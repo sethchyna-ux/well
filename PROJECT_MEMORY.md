@@ -1162,3 +1162,11 @@ Completed all three tracks of Iteration 22 across `well-gpui`, `well-editor`, `w
   - Untracked `crates/well-boot/target` via `git rm -r --cached` and amended `abd23710` into `16e65fe4` (74 source/doc files).
   - Removed the unindexed duplicate pack `.git/objects/pack/pack-f67d82b498de41baf1986cebc80db05f4cb69945 2.pack`.
   - Force-pushed `main` to `origin/main` with `--force-with-lease` and set upstream tracking (`main -> origin/main`).
+
+### Session Update: 2026-12-10 (Gate 1 shortcut and Kitty hardening)
+- Rebound persisted GPUI shortcuts with their catalog key contexts, removed the stale OpenSnippetPicker-to-ExpandSnippet alias, and wired Mneme placeholder/unsafe-command actions into the runtime binder.
+- Relaxed fixed modal minimum widths for narrow-window qualification.
+- Raised the PTY APC pending-sequence ceiling to 256 KiB so bounded Kitty payloads are not truncated before the graphics interceptor; Kitty delete events now preserve delete scope and placement id, with targeted deletion tests.
+- Focused verification passed: `well-shell` 50 tests and `well-gpui` library 33 tests. Workspace formatting still reports pre-existing formatting drift in the parent UI edits.
+- Continued Kitty qualification with a bounded 64-entry image-source cache, `a=p` placement reuse at the current cursor, placement-id replacement, and PTY acknowledgements for query/placement/transmit actions with response suppression support. Full focused suites now pass: `well-shell` 51 tests and `well-gpui` library 33 tests.
+- Kitty overlays now store an absolute terminal anchor row and convert it against the active scrollback viewport; alternate-screen anchors remain local to that screen. Added coordinate regression coverage; `well-gpui` library tests pass 34/34.

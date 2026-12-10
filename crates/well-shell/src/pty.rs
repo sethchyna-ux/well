@@ -15,6 +15,51 @@ fn color_reply(code: u8, [r, g, b]: [u8; 3]) -> Vec<u8> {
     format!("\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\").into_bytes()
 }
 
+/// Build the small acknowledgement required by Kitty query/placement
+/// requests. Pixel decoding remains asynchronous, but acknowledging these
+/// control requests immediately keeps clients such as `icat` from hanging.
+fn kitty_acknowledgement(seq: &[u8]) -> Option<Vec<u8>> {
+    if !seq.starts_with(b"\x1b_G") {
+        return None;
+    }
+    let end = if seq.ends_with(b"\x1b\\") {
+        seq.len().checked_sub(2)?
+    } else if seq.ends_with(b"\x07") {
+        seq.len().checked_sub(1)?
+    } else {
+        return None;
+    };
+    let control = &seq[3..end].split(|byte| *byte == b';').next()?;
+    let mut action = b't';
+    let mut image_id = None;
+    let mut placement_id = None;
+    let mut suppress = false;
+    for pair in control.split(|byte| *byte == b',') {
+        let Some(equal) = pair.iter().position(|byte| *byte == b'=') else {
+            continue;
+        };
+        let key = &pair[..equal];
+        let value = &pair[equal + 1..];
+        match key {
+            b"a" => action = value.first().copied().unwrap_or(b't'),
+            b"i" => image_id = std::str::from_utf8(value).ok()?.parse::<u32>().ok(),
+            b"p" => placement_id = std::str::from_utf8(value).ok()?.parse::<u32>().ok(),
+            b"q" => suppress = matches!(value, b"1" | b"2"),
+            _ => {}
+        }
+    }
+    if suppress || !matches!(action, b'q' | b'p' | b't' | b'T') {
+        return None;
+    }
+    let image_id = image_id.filter(|id| *id != 0)?;
+    let mut reply = format!("\x1b_Gi={image_id}").into_bytes();
+    if let Some(placement_id) = placement_id.filter(|id| *id != 0) {
+        reply.extend_from_slice(format!(",p={placement_id}").as_bytes());
+    }
+    reply.extend_from_slice(b";OK\x1b\\");
+    Some(reply)
+}
+
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     ScreenChanged,
@@ -127,12 +172,16 @@ impl TerminalDecoder {
                     || seq.starts_with(b"\x1b]7;")
                     || seq.starts_with(b"\x1b]8;")
                 {
+                    if let Some(reply) = kitty_acknowledgement(&seq) {
+                        writer.write_all(&reply)?;
+                        writer.flush()?;
+                    }
                     self.graphics.process(&seq);
                 } else if !matches!(seq.get(1), Some(b'_' | b'P' | b'^' | b'X')) {
                     parser.process(&seq);
                     output.extend_from_slice(&seq);
                 }
-            } else if self.pending.len() >= 65536 {
+            } else if self.pending.len() >= 256 * 1024 {
                 self.pending.clear();
                 self.discarded = true;
                 self.previous_escape = byte == 27;
@@ -861,6 +910,35 @@ mod tests {
         assert!(!parser.screen().alternate_screen());
         assert_eq!(parser.screen().contents(), "main");
     }
+
+    #[test]
+    fn kitty_query_and_placement_requests_are_acknowledged() {
+        let mut parser = vt100::Parser::new(24, 80, 100);
+        let mut decoder = TerminalDecoder::default();
+        let mut replies = Vec::new();
+        decoder
+            .process(
+                b"\x1b_Ga=q,i=31;AAAA\x1b\\\x1b_Ga=p,i=10,p=7;\x1b\\",
+                &mut parser,
+                &mut replies,
+            )
+            .unwrap();
+        assert_eq!(
+            replies,
+            b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=10,p=7;OK\x1b\\"
+        );
+        assert_eq!(decoder.graphics.events.len(), 1);
+        assert!(matches!(
+            decoder.graphics.events.pop_front(),
+            Some(GraphicEvent::KittyImage { action: 'p', id: 10, .. })
+        ));
+
+        replies.clear();
+        decoder
+            .process(b"\x1b_Ga=q,i=32,q=2;AAAA\x1b\\", &mut parser, &mut replies)
+            .unwrap();
+        assert!(replies.is_empty());
+    }
     #[test]
     fn oversized_strings_are_bounded_without_leaking_payload() {
         let mut parser = vt100::Parser::new(24, 80, 100);
@@ -871,7 +949,7 @@ mod tests {
         decoder
             .process(&vec![b'x'; 100_000], &mut parser, &mut Vec::new())
             .unwrap();
-        assert!(decoder.pending.len() < 65536);
+        assert!(decoder.pending.len() < 256 * 1024);
         decoder
             .process(b"\x1b\\after", &mut parser, &mut Vec::new())
             .unwrap();

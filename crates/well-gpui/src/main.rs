@@ -3,7 +3,10 @@ use gpui::*;
 
 use well_gpui::{actions, diagnostics, settings_view, ssh_console, terminal};
 
-use actions::{filter_actions_with_bindings, footer_hints_for_context, shortcut_for};
+use actions::{
+    filter_actions_with_bindings, footer_hints_for_context, key_context_for, runtime_binding,
+    shortcut_for,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use settings_view::{CursorShape, SettingsSection, SettingsView, TerminalSettings};
@@ -32,7 +35,11 @@ actions!(
         FocusNextPane,
         OpenSshManager,
         OpenSnippetPicker,
-        ToggleLineNumbers
+        ToggleLineNumbers,
+        ToggleCopilot,
+        ToggleInlineEditor,
+        ExpandOrNextSnippetPlaceholder,
+        ForceExecuteUnsafeCommand
     ]
 );
 
@@ -41,8 +48,17 @@ struct KittyImageOverlay {
     id: u32,
     placement_id: u32,
     image: std::sync::Arc<gpui::Image>,
-    cursor_row: u16,
+    anchor_line: usize,
     cursor_col: u16,
+    width: Option<u32>,
+    height: Option<u32>,
+    columns: Option<u32>,
+    rows: Option<u32>,
+}
+
+#[derive(Clone)]
+struct KittyImageSource {
+    image: std::sync::Arc<gpui::Image>,
     width: Option<u32>,
     height: Option<u32>,
     columns: Option<u32>,
@@ -128,6 +144,7 @@ struct TerminalView {
     selection_head: Option<(u16, u16)>,
     is_selecting: bool,
     kitty_images: Vec<KittyImageOverlay>,
+    kitty_image_sources: std::collections::HashMap<u32, KittyImageSource>,
     mneme_editor: well_editor::MnemeEditor,
     mneme_active: bool,
     cwd: Option<String>,
@@ -148,6 +165,27 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
+    fn kitty_anchor(&self) -> Result<(usize, u16), String> {
+        let mut parser = self.pty.parser.lock().map_err(|e| e.to_string())?;
+        let scrollback = parser.screen().scrollback();
+        let max_scroll = if parser.screen().alternate_screen() {
+            0
+        } else {
+            let screen = parser.screen_mut();
+            screen.set_scrollback(usize::MAX);
+            let max = screen.scrollback();
+            screen.set_scrollback(scrollback);
+            max
+        };
+        let (cursor_row, cursor_col) = parser.screen().cursor_position();
+        let base_line = if parser.screen().alternate_screen() {
+            0
+        } else {
+            max_scroll.saturating_sub(scrollback)
+        };
+        Ok((base_line + cursor_row as usize, cursor_col))
+    }
+
     fn submit_mneme(&mut self, force: bool, cx: &mut Context<Self>) {
         let text = self.mneme_editor.get_text();
         if text.trim().is_empty() {
@@ -253,6 +291,7 @@ impl TerminalView {
             selection_head: None,
             is_selecting: false,
             kitty_images: Vec::new(),
+            kitty_image_sources: std::collections::HashMap::new(),
             mneme_editor: well_editor::MnemeEditor::default(),
             mneme_active: false,
             cwd,
@@ -589,9 +628,29 @@ impl TerminalView {
             }
             _ => return Err("Unsupported Kitty image format".into()),
         };
+        let image = std::sync::Arc::new(image);
         if id != 0 {
-            self.kitty_images
-                .retain(|image| image.id != id || image.placement_id != placement_id);
+            // Re-transmitting an identified image replaces its stored data
+            // and all old placements; `a=p` is the path for adding another
+            // placement without retransmitting pixels.
+            self.kitty_images.retain(|image| image.id != id);
+            while self.kitty_image_sources.len() >= 64
+                && !self.kitty_image_sources.contains_key(&id)
+            {
+                if let Some(old_id) = self.kitty_image_sources.keys().next().copied() {
+                    self.kitty_image_sources.remove(&old_id);
+                }
+            }
+            self.kitty_image_sources.insert(
+                id,
+                KittyImageSource {
+                    image: image.clone(),
+                    width: Some(w),
+                    height: Some(h),
+                    columns,
+                    rows,
+                },
+            );
         }
         let cost = u64::from(w) * u64::from(h) * 4;
         while !self.kitty_images.is_empty()
@@ -606,23 +665,48 @@ impl TerminalView {
         {
             self.kitty_images.remove(0);
         }
-        let (cursor_row, cursor_col) = self
-            .pty
-            .parser
-            .lock()
-            .map_err(|e| e.to_string())?
-            .screen()
-            .cursor_position();
+        let (anchor_line, cursor_col) = self.kitty_anchor()?;
         self.kitty_images.push(KittyImageOverlay {
             id,
             placement_id,
-            image: std::sync::Arc::new(image),
-            cursor_row,
+            image,
+            anchor_line,
             cursor_col,
             width: Some(w),
             height: Some(h),
             columns,
             rows,
+        });
+        Ok(())
+    }
+
+    fn place_cached_image(
+        &mut self,
+        id: u32,
+        placement_id: u32,
+        columns: Option<u32>,
+        rows: Option<u32>,
+    ) -> Result<(), String> {
+        let source = self
+            .kitty_image_sources
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("Kitty image {id} is not available"))?;
+        if placement_id != 0 {
+            self.kitty_images
+                .retain(|image| image.id != id || image.placement_id != placement_id);
+        }
+        let (anchor_line, cursor_col) = self.kitty_anchor()?;
+        self.kitty_images.push(KittyImageOverlay {
+            id,
+            placement_id,
+            image: source.image,
+            anchor_line,
+            cursor_col,
+            width: source.width,
+            height: source.height,
+            columns: columns.or(source.columns),
+            rows: rows.or(source.rows),
         });
         Ok(())
     }
@@ -651,6 +735,7 @@ impl TerminalView {
                     placement_id,
                     format,
                     action,
+                    delete_scope,
                     payload_base64,
                     is_complete,
                     width,
@@ -659,7 +744,36 @@ impl TerminalView {
                     rows,
                 } => {
                     if action == 'd' {
-                        self.kitty_images.retain(|image| id != 0 && image.id != id);
+                        match delete_scope.unwrap_or('a') {
+                            'a' => self.kitty_images.clear(),
+                            'A' => {
+                                self.kitty_images.clear();
+                                self.kitty_image_sources.clear();
+                            }
+                            'i' | 'I' => {
+                                self.kitty_images.retain(|image| {
+                                    if id == 0 || image.id != id {
+                                        true
+                                    } else if placement_id == 0 {
+                                        false
+                                    } else {
+                                        image.placement_id != placement_id
+                                    }
+                                });
+                                if delete_scope == Some('I')
+                                    && !self.kitty_images.iter().any(|image| image.id == id)
+                                {
+                                    self.kitty_image_sources.remove(&id);
+                                }
+                            }
+                            // Unsupported Kitty deletion scopes are ignored
+                            // rather than being misinterpreted as "delete all".
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if action == 'p' {
+                        let _ = self.place_cached_image(id, placement_id, columns, rows);
                         continue;
                     }
                     if !is_complete || payload_base64.len() > 32 * 1024 * 1024 {
@@ -2497,7 +2611,12 @@ impl Render for TerminalView {
                         .iter()
                         .filter(|_| images_enabled)
                         .map(|img_overlay| {
-                            let top = pad_y + img_overlay.cursor_row as f32 * line_height;
+                            let top = terminal::kitty_overlay_top(
+                                img_overlay.anchor_line,
+                                base_line,
+                                line_height,
+                                pad_y,
+                            );
                             let left =
                                 pad_x + img_overlay.cursor_col as f32 * char_width + gutter_px;
                             let mut el = gpui::img(img_overlay.image.clone());
@@ -3252,6 +3371,10 @@ impl WorkspaceView {
         })
         .detach();
         cx.observe(&settings, |view: &mut Self, settings_ent, cx| {
+            // Shortcut edits are persisted by SettingsView. Rebuild the app
+            // keymap from the same authoritative catalog immediately so an
+            // operator does not need to restart Well after rebinding.
+            bind_runtime_keybindings(cx, &settings_ent);
             let req_snip = settings_ent.read(cx).requested_snippet_insert.clone();
             if let Some(trigger) = req_snip {
                 settings_ent.update(cx, |s, _| {
@@ -8984,7 +9107,7 @@ impl WorkspaceView {
                     .id("theia-ssh-modal-box")
                     .w(relative(0.96))
                     .h(relative(0.94))
-                    .min_w(px(640.0))
+                    .min_w_0()
                     .min_h(px(420.0))
                     .overflow_hidden()
                     .bg(theme.bg)
@@ -9254,7 +9377,7 @@ impl WorkspaceView {
                     .id("theia-prism-modal-box")
                     .w(relative(0.96))
                     .h(relative(0.94))
-                    .min_w(px(640.0))
+                    .min_w_0()
                     .min_h(px(420.0))
                     .flex()
                     .flex_col()
@@ -10025,7 +10148,7 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (theme, font_family, geometric_border, settings_open, show_line_numbers) = {
+        let (theme, font_family, geometric_border, settings_open, show_line_numbers, bindings) = {
             let settings = self.settings.read(cx);
             (
                 settings.theme.clone(),
@@ -10033,6 +10156,7 @@ impl Render for WorkspaceView {
                 settings.geometric_border,
                 settings.settings_open,
                 settings.show_line_numbers,
+                settings.custom_bindings.clone(),
             )
         };
         // Select the owner first. An already-focused modal must never fall
@@ -10342,7 +10466,7 @@ impl Render for WorkspaceView {
                         view.toggle_command_palette(window, cx);
                         cx.stop_propagation();
                     }))
-                    .child("⌘K"),
+                    .child(shortcut_for("well::OpenCommandPalette", &bindings).to_string()),
             )
             .child(
                 div()
@@ -10490,7 +10614,7 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(
                 |view: &mut WorkspaceView, _: &OpenSnippetPicker, window, cx| {
-                    view.execute_palette_action("mneme::ExpandSnippet", window, cx);
+                    view.execute_palette_action("mneme::OpenSnippetPicker", window, cx);
                 },
             ))
             .on_action(cx.listener(
@@ -10521,6 +10645,30 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(
                 |view: &mut WorkspaceView, _: &OpenSettings, window, cx| {
                     view.toggle_settings_modal(window, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |view: &mut WorkspaceView, _: &ToggleCopilot, window, cx| {
+                    view.execute_palette_action("pythia::ToggleCopilot", window, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |view: &mut WorkspaceView, _: &ToggleInlineEditor, window, cx| {
+                    view.execute_palette_action("mneme::ToggleInlineEditor", window, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |view: &mut WorkspaceView, _: &ExpandOrNextSnippetPlaceholder, window, cx| {
+                    view.execute_palette_action(
+                        "mneme::ExpandOrNextSnippetPlaceholder",
+                        window,
+                        cx,
+                    );
+                },
+            ))
+            .on_action(cx.listener(
+                |view: &mut WorkspaceView, _: &ForceExecuteUnsafeCommand, window, cx| {
+                    view.execute_palette_action("mneme::ForceExecuteUnsafeCommand", window, cx);
                 },
             ))
             .on_action(cx.listener(
@@ -10750,7 +10898,10 @@ impl Render for WorkspaceView {
                                     .child(if is_active_ssh {
                                         format!("SSH: {tab_title}")
                                     } else {
-                                        "Theia SSH (⇧⌘S)".into()
+                                        format!(
+                                            "Theia SSH ({})",
+                                            shortcut_for("theia::OpenSshManager", &bindings)
+                                        )
                                     })
                             )
                             .child(
@@ -10888,11 +11039,52 @@ impl Render for WorkspaceView {
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.toggle_settings_modal(window, cx);
                                     }))
-                                    .child("🏛️ Theia's Prism (⌘,)")
+                                    .child(format!(
+                                        "🏛️ Theia's Prism ({})",
+                                        shortcut_for("well::OpenSettings", &bindings)
+                                    ))
                             )
                     )
             )
     }
+}
+
+fn bind_runtime_keybindings(cx: &mut App, settings: &Entity<TerminalSettings>) {
+    let bindings = settings.read(cx).custom_bindings.clone();
+    let mut key_bindings = Vec::new();
+
+    macro_rules! bind_action {
+        ($id:literal, $action:expr) => {
+            if let Some(key) = runtime_binding(&bindings, $id) {
+                key_bindings.push(KeyBinding::new(&key, $action, key_context_for($id)));
+            }
+        };
+    }
+
+    bind_action!("well::OpenSettings", OpenSettings);
+    bind_action!("well::OpenCommandPalette", OpenCommandPalette);
+    bind_action!("panes::NewTab", NewTab);
+    bind_action!("mneme::OpenSnippetPicker", OpenSnippetPicker);
+    bind_action!("panes::SplitHorizontal", SplitHorizontal);
+    bind_action!("panes::SplitVertical", SplitVertical);
+    bind_action!("panes::ClosePane", ClosePane);
+    bind_action!("well::Quit", Quit);
+    bind_action!("panes::FocusNextPane", FocusNextPane);
+    bind_action!("theia::OpenSshManager", OpenSshManager);
+    bind_action!("terminal::ToggleLineNumbers", ToggleLineNumbers);
+    bind_action!("pythia::ToggleCopilot", ToggleCopilot);
+    bind_action!("mneme::ToggleInlineEditor", ToggleInlineEditor);
+    bind_action!(
+        "mneme::ExpandOrNextSnippetPlaceholder",
+        ExpandOrNextSnippetPlaceholder
+    );
+    bind_action!("mneme::ForceExecuteUnsafeCommand", ForceExecuteUnsafeCommand);
+
+    // The old fixed aliases (⌘⇧P and F12) bypassed persisted remappings and
+    // could leave two actions active for one physical key. Rebuild the app
+    // keymap from the authoritative operator catalog instead.
+    cx.clear_key_bindings();
+    cx.bind_keys(key_bindings);
 }
 
 fn main() {
@@ -10930,21 +11122,7 @@ fn main() {
         }
 
         let settings_model = cx.new(|_| TerminalSettings::new());
-        cx.bind_keys([
-            KeyBinding::new("cmd-,", OpenSettings, None),
-            KeyBinding::new("cmd-k", OpenCommandPalette, None),
-            KeyBinding::new("cmd-shift-p", OpenCommandPalette, None),
-            KeyBinding::new("cmd-t", NewTab, None),
-            KeyBinding::new("ctrl-r", OpenSnippetPicker, None),
-            KeyBinding::new("cmd-d", SplitHorizontal, None),
-            KeyBinding::new("cmd-shift-d", SplitVertical, None),
-            KeyBinding::new("cmd-w", ClosePane, None),
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-]", FocusNextPane, None),
-            KeyBinding::new("cmd-shift-s", OpenSshManager, None),
-            KeyBinding::new("alt-l", ToggleLineNumbers, None),
-            KeyBinding::new("f12", OpenSettings, None),
-        ]);
+        bind_runtime_keybindings(cx, &settings_model);
 
         cx.set_menus(vec![
             gpui::Menu {

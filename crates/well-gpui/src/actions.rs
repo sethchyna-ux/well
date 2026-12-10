@@ -236,6 +236,15 @@ pub fn shortcut_for<'a>(id: &str, bindings: &'a [(String, String, String)]) -> &
         })
 }
 
+/// Return the context declared by the action catalog so persisted bindings
+/// cannot accidentally become global when they are installed at runtime.
+pub fn key_context_for(id: &str) -> Option<&'static str> {
+    WELL_ACTIONS
+        .iter()
+        .find(|action| action.id == id)
+        .map(|action| action.key_context)
+}
+
 pub fn filter_actions_with_bindings(
     query: &str,
     bindings: &[(String, String, String)],
@@ -272,6 +281,20 @@ pub fn runtime_shortcut(display: &str) -> String {
         .replace('⌘', "cmd-")
         .replace('⏎', "enter")
         .to_lowercase()
+}
+
+/// Resolve a persisted display shortcut into the syntax GPUI accepts.
+///
+/// Empty or malformed user input is deliberately ignored by the runtime
+/// binder. Settings can still display and repair the value without making
+/// application startup panic inside `KeyBinding::new`.
+pub fn runtime_binding(bindings: &[(String, String, String)], id: &str) -> Option<String> {
+    let key = runtime_shortcut(shortcut_for(id, bindings));
+    if key.is_empty() || gpui::Keystroke::parse(&key).is_err() {
+        None
+    } else {
+        Some(key)
+    }
 }
 
 /// Detect shortcut collisions where two distinct actions share the same keybind in the same `key_context`.
@@ -430,6 +453,40 @@ mod tests {
         colliding[1].1 = colliding[0].1.clone();
         let conflicts = detect_keybind_conflicts(&colliding);
         assert!(!conflicts.is_empty());
+    }
+
+    #[test]
+    fn runtime_binding_ignores_empty_and_invalid_values() {
+        let bindings = vec![
+            (
+                "well::OpenCommandPalette".into(),
+                "F12".into(),
+                "Workspace".into(),
+            ),
+            ("well::OpenSettings".into(), "".into(), "Workspace".into()),
+            (
+                "panes::NewTab".into(),
+                "cmd--x".into(),
+                "Workspace".into(),
+            ),
+        ];
+
+        assert_eq!(
+            runtime_binding(&bindings, "well::OpenCommandPalette"),
+            Some("f12".into())
+        );
+        assert_eq!(runtime_binding(&bindings, "well::OpenSettings"), None);
+        assert_eq!(runtime_binding(&bindings, "panes::NewTab"), None);
+    }
+
+    #[test]
+    fn runtime_binding_uses_catalog_contexts() {
+        assert_eq!(key_context_for("well::OpenCommandPalette"), Some("Workspace"));
+        assert_eq!(
+            key_context_for("mneme::ExpandOrNextSnippetPlaceholder"),
+            Some("MnemeInlineEditor")
+        );
+        assert_eq!(key_context_for("missing::Action"), None);
     }
 
     #[test]

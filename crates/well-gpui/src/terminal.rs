@@ -64,6 +64,18 @@ pub fn calculate_grid_dimensions_for_font(
     (cols, rows)
 }
 
+/// Convert an absolute terminal row into the current scrollback viewport.
+/// Kitty placements use absolute rows so they move with terminal content
+/// instead of remaining pinned to the row where they were first displayed.
+pub fn kitty_overlay_top(
+    anchor_line: usize,
+    viewport_base_line: usize,
+    line_height: f32,
+    pad_y: f32,
+) -> f32 {
+    pad_y + (anchor_line as f32 - viewport_base_line as f32) * line_height
+}
+
 pub fn image_format(bytes: &[u8]) -> Result<gpui::ImageFormat, String> {
     let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
     gpui::ImageFormat::from_mime_type(format.to_mime_type())
@@ -112,6 +124,12 @@ mod tests {
                 assert!((rows as f32) * lh <= usable_h);
             }
         }
+    }
+
+    #[test]
+    fn kitty_overlay_tracks_scrollback_viewport() {
+        assert_eq!(kitty_overlay_top(12, 10, 20.0, 8.0), 48.0);
+        assert_eq!(kitty_overlay_top(7, 10, 20.0, 8.0), -52.0);
     }
 
     #[test]
