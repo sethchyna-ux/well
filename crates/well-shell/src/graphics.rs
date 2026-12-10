@@ -9,6 +9,7 @@ struct ChunkAccumulator {
     rows: Option<u32>,
     format: u32,
     action: char,
+    delete_scope: Option<char>,
     placement_id: u32,
 }
 
@@ -19,6 +20,7 @@ pub enum GraphicEvent {
         placement_id: u32,
         format: u32,
         action: char,
+        delete_scope: Option<char>,
         payload_base64: String,
         is_complete: bool, // Support for chunked transmission (m=1)
         width: Option<u32>,
@@ -130,6 +132,7 @@ impl Interceptor {
             {
                 let (keys, b64) = payload_str.split_once(';').unwrap_or((&payload_str, ""));
                 let mut action = 'a';
+                let mut delete_scope = None;
                 let mut format = 32;
                 let mut is_complete = true;
                 let mut id = 0;
@@ -147,6 +150,7 @@ impl Interceptor {
                                     action = c
                                 }
                             }
+                            "d" => delete_scope = v.chars().next(),
                             "f" => format = v.parse().unwrap_or(32),
                             "m" => is_complete = v == "0",
                             "i" => id = v.parse().unwrap_or(0),
@@ -162,6 +166,34 @@ impl Interceptor {
 
                 if !keys.split(',').any(|k| k.starts_with("i=")) {
                     id = self.active_chunk.unwrap_or(id);
+                }
+
+                // Queries are acknowledged by the PTY decoder and must not
+                // enter the image-placement queue as empty image payloads.
+                if action == 'q' {
+                    return;
+                }
+
+                // A delete command terminates any interrupted transfer. It
+                // is a control operation, never an image payload, and must
+                // be delivered even when it omits an image id.
+                if action == 'd' {
+                    self.chunk_accumulators.clear();
+                    self.active_chunk = None;
+                    self.events.push_back(GraphicEvent::KittyImage {
+                        id,
+                        placement_id,
+                        format,
+                        action,
+                        delete_scope,
+                        payload_base64: String::new(),
+                        is_complete: true,
+                        width,
+                        height,
+                        columns,
+                        rows,
+                    });
+                    return;
                 }
                 let prior = self
                     .chunk_accumulators
@@ -200,10 +232,11 @@ impl Interceptor {
                     }
                     entry.format = format;
                     entry.action = action;
+                    entry.delete_scope = delete_scope;
                     entry.placement_id = placement_id;
                 } else {
                     self.active_chunk = None;
-                    let (full_payload, w, h, c, r, f, a, p) =
+                    let (full_payload, w, h, c, r, f, a, d, p) =
                         if let Some(mut prev) = self.chunk_accumulators.remove(&id) {
                             prev.payload.push_str(b64);
                             (
@@ -222,6 +255,11 @@ impl Interceptor {
                                 } else {
                                     prev.action
                                 },
+                                if keys.split(',').any(|k| k.starts_with("d=")) {
+                                    delete_scope
+                                } else {
+                                    prev.delete_scope
+                                },
                                 if keys.split(',').any(|k| k.starts_with("p=")) {
                                     placement_id
                                 } else {
@@ -237,6 +275,7 @@ impl Interceptor {
                                 rows,
                                 format,
                                 action,
+                                delete_scope,
                                 placement_id,
                             )
                         };
@@ -246,6 +285,7 @@ impl Interceptor {
                         placement_id: p,
                         format: f,
                         action: a,
+                        delete_scope: d,
                         payload_base64: full_payload,
                         is_complete: true,
                         width: w,
@@ -409,5 +449,25 @@ mod tests {
             parser.process(format!("\x1b_Gi={id},m=1;YQ==\x1b\\").as_bytes());
         }
         assert_eq!(parser.chunk_accumulators.len(), 64);
+    }
+
+    #[test]
+    fn delete_command_preserves_scope_and_placement_id() {
+        let mut parser = Interceptor::new();
+        parser.process(b"\x1b_Ga=d,d=i,i=42,p=7\x1b\\");
+        match parser.events.pop_front().unwrap() {
+            GraphicEvent::KittyImage {
+                id,
+                placement_id,
+                action,
+                delete_scope,
+                payload_base64,
+                ..
+            } => {
+                assert_eq!((id, placement_id, action, delete_scope), (42, 7, 'd', Some('i')));
+                assert!(payload_base64.is_empty());
+            }
+            _ => panic!("expected delete event"),
+        }
     }
 }

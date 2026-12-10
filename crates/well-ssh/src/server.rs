@@ -284,7 +284,7 @@ impl Handler for TerminalHandler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        key: &russh::keys::PublicKey,
+        key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Error> {
         Ok(
             if user == self.auth.user
@@ -292,7 +292,7 @@ impl Handler for TerminalHandler {
                     .auth
                     .authorized
                     .iter()
-                    .any(|allowed| allowed.key_data() == key.key_data())
+                    .any(|allowed| allowed.key_data() == key.public_key.key_data())
             {
                 server::Auth::Accept
             } else {

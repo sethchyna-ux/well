@@ -2,7 +2,7 @@
 //! Backed by `well-config` atomic TOML persistence (`ConfigStore`),
 //! `~/.config/well/operator_settings.json` full operator state persistence, and `WELL_ACTIONS`.
 
-use crate::actions::{detect_keybind_conflicts, WELL_ACTIONS};
+use crate::actions::{detect_keybind_conflicts, shortcut_for, WELL_ACTIONS};
 use crate::ssh_console::{SshHostEditorDraft, SshTunnelEntry};
 use crate::theme::{parse_hex_color, rgba_to_hex, CustomThemeHex, Theme};
 use gpui::*;
@@ -681,6 +681,7 @@ impl Render for SettingsView {
         }
         let active_section = self.active_section;
         let theme = self.settings.read(cx).theme.clone();
+        let bindings = self.settings.read(cx).custom_bindings.clone();
         let last_save = self.settings.read(cx).last_saved_status.clone();
         let status_msg = if last_save
             .as_ref()
@@ -1980,39 +1981,89 @@ impl Render for SettingsView {
                                 )
                                 .child(
                                     div()
-                                        .id(("rebind-pill", idx))
-                                        .flex_shrink_0()
-                                        .px_2p5()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .cursor(gpui::CursorStyle::PointingHand)
-                                        .bg(if is_rebinding {
-                                            theme.border_active
-                                        } else {
-                                            theme.tab_active_bg
-                                        })
-                                        .border_1()
-                                        .border_color(theme.border_inactive)
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(if is_rebinding {
-                                            theme.bg
-                                        } else {
-                                            theme.border_active
-                                        })
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            if view.rebinding_index == Some(idx) {
-                                                view.rebinding_index = None;
-                                            } else {
-                                                view.rebinding_index = Some(idx);
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(if is_rebinding {
-                                            "Press key...".to_string()
-                                        } else {
-                                            current_key
-                                        }),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id(("rebind-pill", idx))
+                                                .flex_shrink_0()
+                                                .px_2p5()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .cursor(gpui::CursorStyle::PointingHand)
+                                                .bg(if is_rebinding {
+                                                    theme.border_active
+                                                } else {
+                                                    theme.tab_active_bg
+                                                })
+                                                .border_1()
+                                                .border_color(theme.border_inactive)
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(if is_rebinding {
+                                                    theme.bg
+                                                } else {
+                                                    theme.border_active
+                                                })
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    if view.rebinding_index == Some(idx) {
+                                                        view.rebinding_index = None;
+                                                    } else {
+                                                        view.rebinding_index = Some(idx);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(if is_rebinding {
+                                                    "Press key...".to_string()
+                                                } else {
+                                                    current_key
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("edit-rebind", idx))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(theme.border_active)
+                                                .text_color(theme.bg)
+                                                .text_size(px(10.0))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .cursor(gpui::CursorStyle::PointingHand)
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.rebinding_index = Some(idx);
+                                                    cx.notify();
+                                                }))
+                                                .child("✎ Edit"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("clear-rebind", idx))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(theme.tab_inactive_bg)
+                                                .border_1()
+                                                .border_color(theme.border_inactive)
+                                                .text_color(theme.fg)
+                                                .text_size(px(10.0))
+                                                .cursor(gpui::CursorStyle::PointingHand)
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.rebinding_index = None;
+                                                    view.settings.update(cx, |s, cx| {
+                                                        if let Some(slot) = s.custom_bindings.get_mut(idx) {
+                                                            slot.1.clear();
+                                                        }
+                                                        let _ = s.save_to_disk();
+                                                        cx.notify();
+                                                    });
+                                                    view.status_msg = Some("✓ Shortcut disabled".into());
+                                                    cx.notify();
+                                                }))
+                                                .child("Clear"),
+                                        ),
                                 ),
                         );
                     }
@@ -2036,10 +2087,16 @@ impl Render for SettingsView {
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(theme.border_active)
                                     .child(format!(
-                                        "⌨️ Labeled Function Catalog (Page {}/{} — Click Pill to Rebind)",
+                                        "⌨️ Labeled Function Catalog (Page {}/{} — Edit or clear a shortcut)",
                                         current_page + 1,
                                         total_pages
                                     )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0xa89984))
+                                    .child("Click Edit, press a key, or use Clear to disable a binding."),
                             )
                             .child(
                                 div()
@@ -3013,7 +3070,10 @@ impl Render for SettingsView {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(theme.border_active)
-                                    .child("🌐 Open Full 7-Module Theia SSH, Tunnels, Key Vault, PXE & Net Ops Console (⇧⌘S)"),
+                                    .child(format!(
+                                        "🌐 Open Full 7-Module Theia SSH, Tunnels, Key Vault, PXE & Net Ops Console ({})",
+                                        shortcut_for("theia::OpenSshManager", &bindings)
+                                    )),
                             )
                             .child(
                                 div()
@@ -3382,7 +3442,7 @@ impl Render for SettingsView {
                 let make_lore_card =
                     |icon: &'static str,
                      name: &'static str,
-                     key_badge: &'static str,
+                     key_badge: String,
                      badge_color: u32,
                      myth_origin: &'static str,
                      desc_line1: &'static str,
@@ -3496,7 +3556,11 @@ impl Render for SettingsView {
                                     .child(make_lore_card(
                                         "🏛️",
                                         "THEIA & THEIA'S PRISM",
-                                        "⌘, / ⇧⌘S",
+                                        format!(
+                                            "{} / {}",
+                                            shortcut_for("well::OpenSettings", &bindings),
+                                            shortcut_for("theia::OpenSshManager", &bindings)
+                                        ),
                                         0x22d3ee,
                                         "Titaness of Sight, Light & Shining Ether",
                                         "Visual Theme Studio, 24-bit color refraction,",
@@ -3505,7 +3569,7 @@ impl Render for SettingsView {
                                     .child(make_lore_card(
                                         "🌐",
                                         "ATLAS GRID & LATTICE",
-                                        "Top ◈",
+                                        "Top ◈".into(),
                                         0xa855f7,
                                         "Titan Bearing the Celestial Sphere",
                                         "Zero-copy libghostty VT state machine, GPU",
@@ -3521,7 +3585,7 @@ impl Render for SettingsView {
                                     .child(make_lore_card(
                                         "✨",
                                         "PYTHIA AI ORACLE",
-                                        "⌘K",
+                                        shortcut_for("pythia::ToggleCopilot", &bindings).into(),
                                         0xfabd2f,
                                         "High Priestess & Oracle of Delphi",
                                         "Inline natural-language-to-shell AI synthesizer.",
@@ -3530,7 +3594,7 @@ impl Render for SettingsView {
                                     .child(make_lore_card(
                                         "🛡️",
                                         "MNEME SNIPPETS & GATES",
-                                        "^R",
+                                        shortcut_for("mneme::OpenSnippetPicker", &bindings).into(),
                                         0xfb4934,
                                         "Muse of Memory & Preservation",
                                         "Parameterized ${1:arg} workflow templates, multi-line",
@@ -3546,7 +3610,7 @@ impl Render for SettingsView {
                                     .child(make_lore_card(
                                         "⚡",
                                         "METIS HISTORY ENGINE",
-                                        "Sub-2ms",
+                                        "Sub-2ms".into(),
                                         0x8ec07c,
                                         "Goddess of Wise Counsel & Cunning",
                                         "Radix-trie command history (~/.local/share/well/)",
@@ -3555,7 +3619,7 @@ impl Render for SettingsView {
                                     .child(make_lore_card(
                                         "🧭",
                                         "ASTRAEA & CADUCEUS IPC",
-                                        "IPC / Git",
+                                        "IPC / Git".into(),
                                         0x38bdf8,
                                         "Goddess of Precision + Hermes' Staff",
                                         "Tracks live CWD (OSC 7), Git branch & dirty state.",
@@ -3608,8 +3672,16 @@ impl Render for SettingsView {
                                             )
                                             .child(div().text_size(px(10.5)).text_color(theme.fg).child("• Top Center [ −  ∏  □  ◈ ]: Split Down/Right, Equalize & Lattice"))
                                             .child(div().text_size(px(10.5)).text_color(theme.fg).child("• Bottom Left [ >< Theia SSH ]: 7-module SSH Hub + Git branch"))
-                                            .child(div().text_size(px(10.5)).text_color(theme.fg).child("• Bottom Center: Clickable ⇧⌘P Functions, ⌘K Pythia, ^R Mneme"))
-                                            .child(div().text_size(px(10.5)).text_color(theme.fg).child("• Bottom Right [ 🏛️ Theia's Prism (⌘,) ]: Unified Control Center")),
+                                            .child(div().text_size(px(10.5)).text_color(theme.fg).child(format!(
+                                                "• Bottom Center: Clickable {} Functions, {} Pythia, {} Mneme",
+                                                shortcut_for("well::OpenCommandPalette", &bindings),
+                                                shortcut_for("pythia::ToggleCopilot", &bindings),
+                                                shortcut_for("mneme::OpenSnippetPicker", &bindings)
+                                            )))
+                                            .child(div().text_size(px(10.5)).text_color(theme.fg).child(format!(
+                                                "• Bottom Right [ 🏛️ Theia's Prism ({}) ]: Unified Control Center",
+                                                shortcut_for("well::OpenSettings", &bindings)
+                                            ))),
                                     )
                                     .child(
                                         div()
@@ -4080,7 +4152,10 @@ impl Render for SettingsView {
                                             cx.notify();
                                         }
                                     }))
-                                    .child("🎨 Theia's Prism (⌘,)"),
+                                    .child(format!(
+                                        "🎨 Theia's Prism ({})",
+                                        shortcut_for("well::OpenSettings", &bindings)
+                                    )),
                             )
                             .child(
                                 div()
@@ -4102,7 +4177,10 @@ impl Render for SettingsView {
                                             cx.notify();
                                         });
                                     }))
-                                    .child("🌐 Theia SSH & Net Ops (⇧⌘S)"),
+                                    .child(format!(
+                                        "🌐 Theia SSH & Net Ops ({})",
+                                        shortcut_for("theia::OpenSshManager", &bindings)
+                                    )),
                             )
                             .child(
                                 div()
