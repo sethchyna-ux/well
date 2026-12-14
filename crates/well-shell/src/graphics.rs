@@ -464,7 +464,10 @@ mod tests {
                 payload_base64,
                 ..
             } => {
-                assert_eq!((id, placement_id, action, delete_scope), (42, 7, 'd', Some('i')));
+                assert_eq!(
+                    (id, placement_id, action, delete_scope),
+                    (42, 7, 'd', Some('i'))
+                );
                 assert!(payload_base64.is_empty());
             }
             _ => panic!("expected delete event"),

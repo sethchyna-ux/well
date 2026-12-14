@@ -923,14 +923,15 @@ mod tests {
                 &mut replies,
             )
             .unwrap();
-        assert_eq!(
-            replies,
-            b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=10,p=7;OK\x1b\\"
-        );
+        assert_eq!(replies, b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=10,p=7;OK\x1b\\");
         assert_eq!(decoder.graphics.events.len(), 1);
         assert!(matches!(
             decoder.graphics.events.pop_front(),
-            Some(GraphicEvent::KittyImage { action: 'p', id: 10, .. })
+            Some(GraphicEvent::KittyImage {
+                action: 'p',
+                id: 10,
+                ..
+            })
         ));
 
         replies.clear();

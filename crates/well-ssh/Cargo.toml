@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 async-trait = "0.1"
+base64 = "0.23.1"
 keyring = "4.2.0"
 ring = "0.17"
 russh = "0.65.1"
@@ -15,6 +16,4 @@ thiserror = "1.0"
 tokio = "1.53.1"
 portable-pty = "0.8"
 well-ipc = { path = "../well-ipc" }
-
-[dev-dependencies]
 tempfile = "3"

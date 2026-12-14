@@ -331,7 +331,10 @@ mod tests {
         let fb = vec![0x1234_5678u32; 90];
         let dirty = tracker.compute_dirty_tiles(&fb);
         assert_eq!(dirty.len(), 4);
-        assert_eq!((dirty[3].x, dirty[3].y, dirty[3].width, dirty[3].height), (8, 8, 2, 1));
+        assert_eq!(
+            (dirty[3].x, dirty[3].y, dirty[3].width, dirty[3].height),
+            (8, 8, 2, 1)
+        );
     }
 
     #[test]

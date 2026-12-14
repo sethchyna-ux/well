@@ -14,9 +14,9 @@ use ssh_console::{
     detect_primary_lan_ip, discover_arp_neighbors, discover_known_hosts,
     discover_listening_sockets, discover_network_interfaces, resolve_dns_query, run_fast_port_scan,
     run_ping_probe, send_wol_magic_packet, start_http_key_server, ArpNeighborEntry,
-    DiscoveredSshKey, KnownHostEntry, ListeningSocket, LocalNetworkInterface, PingProbeResult,
-    PortScanResult, PxeServerMode, ServerHubSubtab, SmbShareEntry, SshConsoleInputField,
-    SshConsoleSection, SshHostEditorDraft, SshTunnelEntry, SshTunnelKind,
+    DiscoveredSshKey, KnownHostEntry, ListeningSocket, LocalNetworkInterface, PeerDraft,
+    PeerDraftField, PingProbeResult, PortScanResult, PxeServerMode, ServerHubSubtab, SmbShareEntry,
+    SshConsoleInputField, SshConsoleSection, SshHostEditorDraft, SshTunnelEntry, SshTunnelKind,
 };
 
 use well_shell::ssh::{SshEngine, SshHostConfig, SshTarget};
@@ -327,11 +327,7 @@ impl TerminalView {
         }
     }
 
-    fn is_cell_selected(
-        sel: Option<((u16, u16), (u16, u16))>,
-        row: u16,
-        col: u16,
-    ) -> bool {
+    fn is_cell_selected(sel: Option<((u16, u16), (u16, u16))>, row: u16, col: u16) -> bool {
         if let Some((start, end)) = sel {
             (row, col) >= start && (row, col) <= end
         } else {
@@ -2068,8 +2064,8 @@ impl Render for TerminalView {
                         cx.notify();
                     }),
                 )
-                .on_mouse_move(cx.listener(
-                    |this, event: &gpui::MouseMoveEvent, _window, cx| {
+                .on_mouse_move(
+                    cx.listener(|this, event: &gpui::MouseMoveEvent, _window, cx| {
                         if !this.is_selecting {
                             return;
                         }
@@ -2082,8 +2078,8 @@ impl Render for TerminalView {
                             this.selection_head = Some((row, col));
                             cx.notify();
                         }
-                    },
-                ))
+                    }),
+                )
                 .on_mouse_up(
                     gpui::MouseButton::Left,
                     cx.listener(|this, event: &gpui::MouseUpEvent, _window, cx| {
@@ -2431,7 +2427,12 @@ impl Render for TerminalView {
                                     if let Some(item) = cx.read_from_clipboard() {
                                         if let Some(text) = item.text() {
                                             use std::io::Write;
-                                            let _ = this.pty.writer.lock().unwrap().write_all(text.as_bytes());
+                                            let _ = this
+                                                .pty
+                                                .writer
+                                                .lock()
+                                                .unwrap()
+                                                .write_all(text.as_bytes());
                                             this.input_buffer.push_str(&text);
                                             this.clear_selection();
                                             cx.notify();
@@ -2528,7 +2529,12 @@ impl Render for TerminalView {
                                 if let Some(item) = cx.read_from_clipboard() {
                                     if let Some(text) = item.text() {
                                         use std::io::Write;
-                                        let _ = this.pty.writer.lock().unwrap().write_all(text.as_bytes());
+                                        let _ = this
+                                            .pty
+                                            .writer
+                                            .lock()
+                                            .unwrap()
+                                            .write_all(text.as_bytes());
                                         this.input_buffer.push_str(&text);
                                         this.clear_selection();
                                         cx.notify();
@@ -3119,7 +3125,6 @@ pub enum KeyVaultSubtab {
     KnownHosts,
 }
 
-#[derive(Clone, Debug)]
 struct TheiaSshState {
     open: bool,
     section: SshConsoleSection,
@@ -3161,13 +3166,52 @@ struct TheiaSshState {
     net_ping_result: Option<PingProbeResult>,
     net_dns_results: Vec<String>,
     net_busy: bool,
+    peer_candidates: Vec<well_ssh::peer::PeerCandidate>,
+    peer_discovery_busy: bool,
+    peer_draft: PeerDraft,
+    peer_draft_field: PeerDraftField,
+    peer_registry: well_config::peers::PeerRegistry,
+    peer_registry_store: Option<well_config::peers::PeerRegistryStore>,
+    peer_transfer_busy: bool,
+    peer_transfer_progress: (u64, u64),
+    peer_transfer_status: Option<String>,
+    peer_tunnels: Vec<ActivePeerTunnel>,
     status_message: Option<String>,
     forward_caduceus_ipc: bool,
+}
+
+struct ActivePeerTunnel {
+    peer_id: String,
+    local_port: u16,
+    peer_port: u16,
+    handle: well_ssh::peer::ManagedTunnel,
+}
+
+fn expand_peer_path(value: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(value);
+    if value == "~" || value.starts_with("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            if value == "~" {
+                return std::path::PathBuf::from(home);
+            }
+            return std::path::PathBuf::from(home).join(value.trim_start_matches("~/"));
+        }
+    }
+    path.to_path_buf()
 }
 
 impl Default for TheiaSshState {
     fn default() -> Self {
         let lan_ip = detect_primary_lan_ip().to_string();
+        let (peer_registry_store, peer_registry, peer_settings_error) =
+            match well_config::peers::PeerRegistryStore::load_default() {
+                Ok((store, registry)) => (Some(store), registry, None),
+                Err(error) => (
+                    None,
+                    well_config::peers::PeerRegistry::default(),
+                    Some(format!("Could not load trusted peers: {error}")),
+                ),
+            };
         Self {
             open: false,
             section: SshConsoleSection::HostEditor,
@@ -3216,7 +3260,17 @@ impl Default for TheiaSshState {
             net_ping_result: None,
             net_dns_results: Vec::new(),
             net_busy: false,
-            status_message: None,
+            peer_candidates: Vec::new(),
+            peer_discovery_busy: false,
+            peer_draft: PeerDraft::default(),
+            peer_draft_field: PeerDraftField::Name,
+            peer_registry,
+            peer_registry_store,
+            peer_transfer_busy: false,
+            peer_transfer_progress: (0, 0),
+            peer_transfer_status: None,
+            peer_tunnels: Vec::new(),
+            status_message: peer_settings_error,
             forward_caduceus_ipc: true,
         }
     }
@@ -3249,6 +3303,7 @@ impl TheiaSshState {
             SshConsoleInputField::SmbUsername => self.smb_draft_user.clone(),
             SshConsoleInputField::NetTargetHost => self.net_target_host.clone(),
             SshConsoleInputField::NetTargetMac => self.net_target_mac.clone(),
+            SshConsoleInputField::PeerDraft => self.peer_draft.value(self.peer_draft_field).into(),
         }
     }
 
@@ -3290,6 +3345,7 @@ impl TheiaSshState {
             SshConsoleInputField::SmbUsername => self.smb_draft_user.push_str(text),
             SshConsoleInputField::NetTargetHost => self.net_target_host.push_str(text),
             SshConsoleInputField::NetTargetMac => self.net_target_mac.push_str(text),
+            SshConsoleInputField::PeerDraft => self.peer_draft.append(self.peer_draft_field, text),
         }
     }
 
@@ -3319,6 +3375,7 @@ impl TheiaSshState {
             SshConsoleInputField::SmbUsername => self.smb_draft_user.clear(),
             SshConsoleInputField::NetTargetHost => self.net_target_host.clear(),
             SshConsoleInputField::NetTargetMac => self.net_target_mac.clear(),
+            SshConsoleInputField::PeerDraft => self.peer_draft.clear(self.peer_draft_field),
         }
     }
 }
@@ -4349,6 +4406,11 @@ impl WorkspaceView {
                 SshConsoleSection::NetworkTools,
                 "📡",
                 "Networking Tools (Port Scan, ARP, WoL)",
+            ),
+            (
+                SshConsoleSection::PeerSharing,
+                "⇄",
+                "LAN Peer Discovery & Sharing",
             ),
         ];
 
@@ -7013,7 +7075,7 @@ impl WorkspaceView {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.fg)
-                                                    .child("Uses ~/.ssh/authorized_keys. Password auth requires WELL_SSH_PASSWORD in the launch environment."),
+                                                    .child("Uses ~/.ssh/authorized_keys. WELL_SSH_SHARE_ROOT enables a transfer-only host. WELL_LAN_PEER_DISCOVERY=1 opts into IPv4 LAN discovery (bind SSH to a private address). Transfers require a pinned known_hosts entry and SSH key."),
                                             ),
                                     )
                                     .child(
@@ -7041,7 +7103,7 @@ impl WorkspaceView {
                                                         else {
                                                             let address=format!("{}:{}",view.ssh_state.server_listen_addr,view.ssh_state.server_port).parse();
                                                             match address {
-                                                                Ok(address)=>{view.ssh_state.server_host=Some(well_ssh::server::SshHost::start(well_ssh::server::HostConfig{address,public_key_auth:view.ssh_state.allow_pubkey_auth,password_auth:view.ssh_state.allow_password_auth,home:std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default(),user:std::env::var("USER").unwrap_or_default()}));}
+                                                                Ok(address)=>{view.ssh_state.server_host=Some(well_ssh::server::SshHost::start(well_ssh::server::HostConfig{address,public_key_auth:view.ssh_state.allow_pubkey_auth,password_auth:view.ssh_state.allow_password_auth,home:std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default(),user:std::env::var("USER").unwrap_or_default(),file_share_root:std::env::var_os("WELL_SSH_SHARE_ROOT").map(std::path::PathBuf::from),lan_discovery:matches!(std::env::var("WELL_LAN_PEER_DISCOVERY").as_deref(),Ok("1"))}));}
                                                                 Err(e)=>{view.ssh_state.status_message=Some(format!("Invalid listen address: {e}"));}
                                                             }
                                                         }
@@ -8202,6 +8264,484 @@ impl WorkspaceView {
                             ),
                     )
                     .child(share_cards)
+                    .into_any_element()
+            }
+            SshConsoleSection::PeerSharing => {
+                let candidates = self.ssh_state.peer_candidates.clone();
+                let busy = self.ssh_state.peer_discovery_busy;
+                let peers = self.ssh_state.peer_registry.peers.clone();
+                let mut candidate_rows = div().flex().flex_col().gap_2();
+                for (index, candidate) in candidates.iter().enumerate() {
+                    let candidate_for_form = candidate.clone();
+                    candidate_rows = candidate_rows.child(
+                        div()
+                            .id(("peer-candidate", index))
+                            .p_3()
+                            .rounded_lg()
+                            .bg(theme.tab_active_bg)
+                            .border_1()
+                            .border_color(theme.border_inactive)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.fg)
+                                    .child(candidate.display_name.clone()),
+                            )
+                            .child(div().text_xs().text_color(theme.fg).child(format!(
+                                "{}:{} · UNTRUSTED CANDIDATE",
+                                candidate.address, candidate.ssh_port
+                            )))
+                            .child(
+                                div()
+                                    .id(("use-peer-candidate", index))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(theme.border_active)
+                                    .text_xs()
+                                    .text_color(theme.bg)
+                                    .cursor(gpui::CursorStyle::PointingHand)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.ssh_state.peer_draft.name =
+                                            candidate_for_form.display_name.clone();
+                                        view.ssh_state.peer_draft.address =
+                                            candidate_for_form.address.to_string();
+                                        view.ssh_state.peer_draft.port =
+                                            candidate_for_form.ssh_port.to_string();
+                                        view.ssh_state.peer_draft_field = PeerDraftField::User;
+                                        view.ssh_state.active_input =
+                                            SshConsoleInputField::PeerDraft;
+                                        cx.notify();
+                                    }))
+                                    .child("Use candidate details (still untrusted)"),
+                            ),
+                    );
+                }
+                if candidates.is_empty() {
+                    candidate_rows = candidate_rows.child(
+                        div()
+                            .p_3()
+                            .text_sm()
+                            .text_color(theme.fg)
+                            .child("No candidates discovered yet. Discovery never pairs or connects automatically."),
+                    );
+                }
+                let peer_inputs = [
+                    (
+                        PeerDraftField::Name,
+                        "Peer name",
+                        self.ssh_state.peer_draft.name.clone(),
+                    ),
+                    (
+                        PeerDraftField::Address,
+                        "LAN IP address",
+                        self.ssh_state.peer_draft.address.clone(),
+                    ),
+                    (
+                        PeerDraftField::Port,
+                        "SSH port",
+                        self.ssh_state.peer_draft.port.clone(),
+                    ),
+                    (
+                        PeerDraftField::User,
+                        "SSH user",
+                        self.ssh_state.peer_draft.user.clone(),
+                    ),
+                    (
+                        PeerDraftField::IdentityFile,
+                        "SSH identity file",
+                        self.ssh_state.peer_draft.identity_file.clone(),
+                    ),
+                    (
+                        PeerDraftField::Fingerprint,
+                        "Verified host fingerprint (SHA256:…)",
+                        self.ssh_state.peer_draft.fingerprint.clone(),
+                    ),
+                    (
+                        PeerDraftField::LocalPath,
+                        "Local source/destination path",
+                        self.ssh_state.peer_draft.local_path.clone(),
+                    ),
+                    (
+                        PeerDraftField::RemotePath,
+                        "Remote relative path (within share)",
+                        self.ssh_state.peer_draft.remote_path.clone(),
+                    ),
+                    (
+                        PeerDraftField::TunnelLocalPort,
+                        "Tunnel local loopback port",
+                        self.ssh_state.peer_draft.tunnel_local_port.clone(),
+                    ),
+                    (
+                        PeerDraftField::TunnelRemotePort,
+                        "Tunnel peer port",
+                        self.ssh_state.peer_draft.tunnel_remote_port.clone(),
+                    ),
+                ];
+                let mut peer_form = div().flex().flex_col().gap_1();
+                for (index, (field, label, value)) in peer_inputs.into_iter().enumerate() {
+                    let selected = self.ssh_state.active_input == SshConsoleInputField::PeerDraft
+                        && self.ssh_state.peer_draft_field == field;
+                    peer_form = peer_form.child(
+                        div()
+                            .id(("peer-draft-field", index))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if selected {
+                                theme.border_active
+                            } else {
+                                theme.bg
+                            })
+                            .text_xs()
+                            .text_color(theme.fg)
+                            .cursor(gpui::CursorStyle::IBeam)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.ssh_state.active_input = SshConsoleInputField::PeerDraft;
+                                view.ssh_state.peer_draft_field = field;
+                                cx.notify();
+                            }))
+                            .child(format!(
+                                "{label}: {}{}",
+                                if value.is_empty() { "<empty>" } else { &value },
+                                if selected { " │" } else { "" }
+                            )),
+                    );
+                }
+
+                let mut peer_cards = div().flex().flex_col().gap_2();
+                if peers.is_empty() {
+                    peer_cards = peer_cards
+                        .child(div().p_3().text_sm().text_color(theme.fg).child(
+                        "No trusted peers yet. Verify a fingerprint out of band before pairing.",
+                    ));
+                }
+                for (index, peer) in peers.iter().enumerate() {
+                    let peer_id = peer.id.clone();
+                    let peer_send = peer.clone();
+                    let peer_receive = peer.clone();
+                    let peer_start_tunnel = peer.clone();
+                    let peer_remove = peer.clone();
+                    let active_tunnel = self
+                        .ssh_state
+                        .peer_tunnels
+                        .iter()
+                        .find(|tunnel| tunnel.peer_id == peer.id);
+                    let running = active_tunnel.is_some();
+                    let tunnel_status = active_tunnel
+                        .map(|tunnel| {
+                            format!(
+                                "Managed tunnel: 127.0.0.1:{} → peer:{}",
+                                tunnel.local_port, tunnel.peer_port
+                            )
+                        })
+                        .unwrap_or_else(|| "No managed tunnel".into());
+                    let mut peer_card = div()
+                        .id(("trusted-peer-card", index))
+                        .p_3()
+                        .rounded_lg()
+                        .bg(theme.tab_active_bg)
+                        .border_1()
+                        .border_color(if running {
+                            rgb(0x10b981)
+                        } else {
+                            theme.border_inactive
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme.fg)
+                                .child(peer.name.clone()),
+                        )
+                        .child(div().text_xs().text_color(theme.fg).child(format!(
+                            "{}:{} · {} · {}",
+                            peer.address, peer.ssh_port, peer.ssh_user, peer.host_fingerprint
+                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if running { rgb(0x34d399) } else { theme.fg })
+                                .child(tunnel_status),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(("trusted-peer-send", index))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme.border_active)
+                                        .text_xs()
+                                        .text_color(theme.bg)
+                                        .cursor(if self.ssh_state.peer_transfer_busy {
+                                            gpui::CursorStyle::Arrow
+                                        } else {
+                                            gpui::CursorStyle::PointingHand
+                                        })
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.spawn_peer_transfer(peer_send.clone(), true, cx);
+                                        }))
+                                        .child("Send selected file"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("trusted-peer-receive", index))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme.border_active)
+                                        .text_xs()
+                                        .text_color(theme.bg)
+                                        .cursor(if self.ssh_state.peer_transfer_busy {
+                                            gpui::CursorStyle::Arrow
+                                        } else {
+                                            gpui::CursorStyle::PointingHand
+                                        })
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.spawn_peer_transfer(
+                                                peer_receive.clone(),
+                                                false,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Receive selected file"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("trusted-peer-tunnel", index))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(if running {
+                                            rgb(0x991b1b)
+                                        } else {
+                                            theme.border_active
+                                        })
+                                        .text_xs()
+                                        .text_color(theme.bg)
+                                        .cursor(gpui::CursorStyle::PointingHand)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            if running {
+                                                view.stop_peer_tunnel(&peer_id, cx);
+                                            } else {
+                                                view.start_peer_tunnel(
+                                                    peer_start_tunnel.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child(if running {
+                                            "Stop tunnel"
+                                        } else {
+                                            "Start loopback tunnel"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("trusted-peer-remove", index))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(0x7f1d1d))
+                                        .text_xs()
+                                        .text_color(theme.fg)
+                                        .cursor(gpui::CursorStyle::PointingHand)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.remove_trusted_peer(&peer_remove, cx);
+                                        }))
+                                        .child("Remove trust"),
+                                ),
+                        );
+                    if self.ssh_state.peer_transfer_busy {
+                        peer_card =
+                            peer_card.child(div().text_xs().text_color(theme.fg).child(format!(
+                                "Transfer: {} / {} bytes",
+                                self.ssh_state.peer_transfer_progress.0,
+                                self.ssh_state.peer_transfer_progress.1
+                            )));
+                    }
+                    if running {
+                        let refresh_id = peer.id.clone();
+                        peer_card = peer_card.child(
+                            div()
+                                .id(("trusted-peer-refresh-tunnel", index))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.border_inactive)
+                                .text_xs()
+                                .text_color(theme.fg)
+                                .cursor(gpui::CursorStyle::PointingHand)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.refresh_peer_tunnel(&refresh_id, cx);
+                                }))
+                                .child("Refresh tunnel process status"),
+                        );
+                    }
+                    peer_cards = peer_cards.child(peer_card);
+                }
+                let transfer_status = self.ssh_state.peer_transfer_status.clone();
+                let global_status = self.ssh_state.status_message.clone();
+
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .id("peer-sharing-scroll")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .p_4()
+                            .rounded_xl()
+                            .bg(theme.tab_active_bg)
+                            .border_1()
+                            .border_color(theme.border_inactive)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.fg)
+                                    .child("LAN Peer Discovery"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.fg)
+                                    .child("Discovery returns untrusted candidates only. Select a candidate, enter its SSH user/key and an independently verified SHA256 host fingerprint, then explicitly pair. Transfers remain encrypted and scoped to one relative file."),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.fg)
+                                    .child("To advertise this host, opt in with WELL_LAN_PEER_DISCOVERY=1 and bind the SSH host to a private IPv4 address. A transfer-only host also requires WELL_SSH_SHARE_ROOT."),
+                            )
+                            .child(
+                                div()
+                                    .id("discover-lan-peers")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(theme.border_active)
+                                    .text_color(theme.bg)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .cursor(if busy {
+                                        gpui::CursorStyle::Arrow
+                                    } else {
+                                        gpui::CursorStyle::PointingHand
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.spawn_peer_discovery(cx);
+                                    }))
+                                    .child(if busy {
+                                        "Searching LAN (up to 5s)…"
+                                    } else {
+                                        "Discover LAN peers"
+                                    }),
+                            ),
+                    )
+                    .child(candidate_rows)
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(theme.tab_active_bg)
+                            .border_1()
+                            .border_color(theme.border_inactive)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.fg)
+                                    .child("Pair, transfer, and tunnel settings"),
+                            )
+                            .child(peer_form)
+                            .child(
+                                div()
+                                    .id("pair-lan-peer")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(theme.border_active)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.bg)
+                                    .cursor(gpui::CursorStyle::PointingHand)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.spawn_pair_peer(cx);
+                                    }))
+                                    .child("Verify fingerprint & trust this peer"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.fg)
+                                    .child("Local path is the selected source or new destination; the remote path must be relative to the peer's configured share. Tunnel listeners bind only to 127.0.0.1."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("peer-choose-source")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(theme.border_active)
+                                    .text_xs()
+                                    .text_color(theme.bg)
+                                    .cursor(gpui::CursorStyle::PointingHand)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.choose_peer_local_path(false, cx);
+                                    }))
+                                    .child("Browse source file…"),
+                            )
+                            .child(
+                                div()
+                                    .id("peer-choose-destination")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(theme.border_active)
+                                    .text_xs()
+                                    .text_color(theme.bg)
+                                    .cursor(gpui::CursorStyle::PointingHand)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.choose_peer_local_path(true, cx);
+                                    }))
+                                    .child("Choose download destination…"),
+                            ),
+                    )
+                    .child(peer_cards)
+                    .when_some(transfer_status, |el, status| {
+                        el.child(div().text_xs().text_color(theme.fg).child(status))
+                    })
+                    .when_some(global_status, |el, status| {
+                        el.child(div().text_xs().text_color(theme.fg).child(status))
+                    })
                     .into_any_element()
             }
             SshConsoleSection::NetworkTools => {
@@ -9912,6 +10452,583 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn spawn_peer_discovery(&mut self, cx: &mut Context<Self>) {
+        if self.ssh_state.peer_discovery_busy {
+            return;
+        }
+        self.ssh_state.peer_discovery_busy = true;
+        self.ssh_state.status_message = Some("Searching for untrusted LAN candidates…".into());
+        cx.notify();
+
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let cx = cx.clone();
+            async move {
+                let result = cx
+                    .background_executor()
+                    .spawn(async {
+                        well_ssh::peer::discover_peers(std::time::Duration::from_secs(5))
+                    })
+                    .await;
+                let _ = cx.update(|cx| {
+                    if let Some(view) = this.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.ssh_state.peer_discovery_busy = false;
+                            match result {
+                                Ok(candidates) => {
+                                    view.ssh_state.status_message = Some(format!(
+                                        "{} untrusted LAN candidates found",
+                                        candidates.len()
+                                    ));
+                                    view.ssh_state.peer_candidates = candidates;
+                                }
+                                Err(error) => {
+                                    view.ssh_state.status_message =
+                                        Some(format!("LAN discovery failed: {error}"));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_pair_peer(&mut self, cx: &mut Context<Self>) {
+        let draft = self.ssh_state.peer_draft.clone();
+        let address = match draft.address.trim().parse::<std::net::IpAddr>() {
+            Ok(address) => address,
+            Err(_) => {
+                self.ssh_state.status_message =
+                    Some("Enter a literal private LAN IP address".into());
+                cx.notify();
+                return;
+            }
+        };
+        let port = match draft.port.parse::<u16>() {
+            Ok(port) if port != 0 => port,
+            _ => {
+                self.ssh_state.status_message = Some("Enter a valid peer SSH port".into());
+                cx.notify();
+                return;
+            }
+        };
+        let identity_file = expand_peer_path(&draft.identity_file);
+        if !identity_file.is_file() {
+            self.ssh_state.status_message =
+                Some("The selected SSH identity file does not exist".into());
+            cx.notify();
+            return;
+        }
+        let identity_file = match identity_file.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                self.ssh_state.status_message =
+                    Some(format!("Could not resolve SSH identity path: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let store_path = match self.ssh_state.peer_registry_store.as_ref() {
+            Some(store) => store.path().to_path_buf(),
+            None => {
+                self.ssh_state.status_message =
+                    Some("Trusted-peer settings are unavailable; check the settings path".into());
+                cx.notify();
+                return;
+            }
+        };
+        let id = well_ssh::peer::trusted_peer_id(address, port, draft.user.trim());
+        if self
+            .ssh_state
+            .peer_registry
+            .peers
+            .iter()
+            .any(|peer| peer.id == id)
+        {
+            self.ssh_state.status_message =
+                Some("This peer is already trusted; remove it before pairing again".into());
+            cx.notify();
+            return;
+        }
+        let known_hosts_file = store_path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("peer-host-keys")
+            .join(&id);
+        let peer = well_config::peers::TrustedPeer {
+            id,
+            name: draft.name.trim().to_string(),
+            address: address.to_string(),
+            ssh_port: port,
+            ssh_user: draft.user.trim().to_string(),
+            identity_file: identity_file.to_string_lossy().into_owned(),
+            known_hosts_file: known_hosts_file.to_string_lossy().into_owned(),
+            host_fingerprint: draft.fingerprint.trim().to_string(),
+        };
+        if let Err(error) = peer.validate() {
+            self.ssh_state.status_message = Some(error);
+            cx.notify();
+            return;
+        }
+        let expected_fingerprint = peer.host_fingerprint.clone();
+        self.ssh_state.status_message = Some(format!(
+            "Checking {} against the fingerprint you verified…",
+            peer.name
+        ));
+        cx.notify();
+
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let cx = cx.clone();
+            async move {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let (mut store, mut registry) =
+                            well_config::peers::PeerRegistryStore::load(store_path)
+                                .map_err(|error| error.to_string())?;
+                        if registry.peers.iter().any(|known| known.id == peer.id) {
+                            return Err(String::from(
+                                "This peer was paired in another Well instance",
+                            ));
+                        }
+                        well_ssh::peer::pin_peer_host_key(
+                            address,
+                            port,
+                            &expected_fingerprint,
+                            std::path::Path::new(&peer.known_hosts_file),
+                        )?;
+                        registry.peers.push(peer);
+                        store.save(&registry).map_err(|error| error.to_string())?;
+                        Ok((store, registry))
+                    })
+                    .await;
+                let _ = cx.update(|cx| {
+                    if let Some(view) = this.upgrade() {
+                        view.update(cx, |view, cx| {
+                            match result {
+                                Ok((store, registry)) => {
+                                    view.ssh_state.peer_registry_store = Some(store);
+                                    view.ssh_state.peer_registry = registry;
+                                    view.ssh_state.status_message =
+                                        Some("Peer fingerprint verified and trusted".into());
+                                }
+                                Err(error) => {
+                                    view.ssh_state.status_message =
+                                        Some(format!("Could not trust peer: {error}"));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn validate_trusted_peer(
+        &self,
+        peer: &well_config::peers::TrustedPeer,
+    ) -> Result<std::net::IpAddr, String> {
+        peer.validate()?;
+        let address = peer
+            .address
+            .parse::<std::net::IpAddr>()
+            .map_err(|error| format!("Trusted peer address is invalid: {error}"))?;
+        let store = self
+            .ssh_state
+            .peer_registry_store
+            .as_ref()
+            .ok_or_else(|| "Trusted-peer settings are unavailable".to_string())?;
+        let managed_key_path = store
+            .path()
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("peer-host-keys")
+            .join(&peer.id);
+        if std::path::Path::new(&peer.known_hosts_file) != managed_key_path {
+            return Err("Trusted peer key is outside Well's managed key directory".into());
+        }
+        well_ssh::peer::verify_pinned_host_key_file(
+            address,
+            peer.ssh_port,
+            &peer.host_fingerprint,
+            &managed_key_path,
+        )?;
+        let identity_path = std::path::Path::new(&peer.identity_file);
+        let identity_metadata = std::fs::symlink_metadata(identity_path)
+            .map_err(|error| format!("Cannot inspect SSH identity file: {error}"))?;
+        if identity_metadata.file_type().is_symlink() || !identity_metadata.is_file() {
+            return Err("SSH identity must be a regular, non-symlink file".into());
+        }
+        Ok(address)
+    }
+
+    fn choose_peer_local_path(&mut self, save_destination: bool, cx: &mut Context<Self>) {
+        self.ssh_state.active_input = SshConsoleInputField::PeerDraft;
+        self.ssh_state.peer_draft_field = PeerDraftField::LocalPath;
+        self.ssh_state.status_message = Some(if save_destination {
+            "Choose a new local download destination…".into()
+        } else {
+            "Choose a local file to send…".into()
+        });
+        cx.notify();
+
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let cx = cx.clone();
+            async move {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let script = if save_destination {
+                                "POSIX path of (choose file name with prompt \"Choose download destination\")"
+                            } else {
+                                "POSIX path of (choose file with prompt \"Choose source file\")"
+                            };
+                            let output = std::process::Command::new("osascript")
+                                .args(["-e", script])
+                                .output()
+                                .map_err(|error| error.to_string())?;
+                            if !output.status.success() {
+                                let message = String::from_utf8_lossy(&output.stderr)
+                                    .trim()
+                                    .to_string();
+                                return Err(if message.is_empty() {
+                                    "File selection was cancelled".into()
+                                } else {
+                                    message
+                                });
+                            }
+                            let selected = String::from_utf8_lossy(&output.stdout);
+                            let selected = selected.trim_end_matches(['\r', '\n']);
+                            if selected.is_empty()
+                                || selected.contains('\n')
+                                || selected.contains('\r')
+                                || !std::path::Path::new(selected).is_absolute()
+                            {
+                                return Err("File dialog returned an invalid local path".into());
+                            }
+                            Ok(selected.to_string())
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = save_destination;
+                            Err("Native path selection is currently available on macOS".into())
+                        }
+                    })
+                    .await;
+                let _ = cx.update(|cx| {
+                    if let Some(view) = this.upgrade() {
+                        view.update(cx, |view, cx| {
+                            match result {
+                                Ok(path) => {
+                                    view.ssh_state.peer_draft.local_path = path;
+                                    view.ssh_state.status_message =
+                                        Some("Local path selected".into());
+                                }
+                                Err(error) => {
+                                    view.ssh_state.status_message =
+                                        Some(format!("Path selection: {error}"));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_peer_transfer(
+        &mut self,
+        peer: well_config::peers::TrustedPeer,
+        sending: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ssh_state.peer_transfer_busy {
+            return;
+        }
+        let local_path = expand_peer_path(&self.ssh_state.peer_draft.local_path);
+        let remote_path = std::path::PathBuf::from(&self.ssh_state.peer_draft.remote_path);
+        let address = match self.validate_trusted_peer(&peer) {
+            Ok(address) => address,
+            Err(error) => {
+                self.ssh_state.peer_transfer_status =
+                    Some(format!("Trusted peer validation failed: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let identity = std::path::PathBuf::from(&peer.identity_file);
+        let known_hosts = std::path::PathBuf::from(&peer.known_hosts_file);
+        let port = peer.ssh_port;
+        let user = peer.ssh_user.clone();
+        self.ssh_state.peer_transfer_busy = true;
+        self.ssh_state.peer_transfer_progress = (0, 0);
+        self.ssh_state.peer_transfer_status = Some(format!(
+            "{} {}…",
+            if sending {
+                "Sending to"
+            } else {
+                "Receiving from"
+            },
+            peer.name
+        ));
+        cx.notify();
+
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let cx = cx.clone();
+            async move {
+                use futures::StreamExt;
+                let (progress_tx, mut progress_rx) = futures::channel::mpsc::unbounded();
+                let transfer_task = cx.background_executor().spawn(async move {
+                    let mut progress = |done, total| {
+                        let _ = progress_tx.unbounded_send((done, total));
+                    };
+                    let connection = well_ssh::peer::PeerConnection {
+                        address,
+                        port,
+                        user: &user,
+                        identity: &identity,
+                        known_hosts: &known_hosts,
+                    };
+                    if sending {
+                        well_ssh::peer::send_file_with_progress(
+                            &connection,
+                            &local_path,
+                            &remote_path,
+                            &mut progress,
+                        )
+                    } else {
+                        well_ssh::peer::receive_file_with_progress(
+                            &connection,
+                            &remote_path,
+                            &local_path,
+                            &mut progress,
+                        )
+                    }
+                });
+                while let Some((done, total)) = progress_rx.next().await {
+                    let _ = cx.update(|cx| {
+                        if let Some(view) = this.upgrade() {
+                            view.update(cx, |view, cx| {
+                                view.ssh_state.peer_transfer_progress = (done, total);
+                                view.ssh_state.peer_transfer_status =
+                                    Some(format!("Transfer progress: {done} / {total} bytes"));
+                                cx.notify();
+                            });
+                        }
+                    });
+                }
+                let result = transfer_task.await;
+                let _ = cx.update(|cx| {
+                    if let Some(view) = this.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.ssh_state.peer_transfer_busy = false;
+                            view.ssh_state.peer_transfer_status = Some(match result {
+                                Ok(()) => format!(
+                                    "{} {}",
+                                    if sending { "Sent to" } else { "Received from" },
+                                    peer.name
+                                ),
+                                Err(error) => format!("Transfer failed: {error}"),
+                            });
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_peer_tunnel(&mut self, peer: well_config::peers::TrustedPeer, cx: &mut Context<Self>) {
+        let local_port = match self.ssh_state.peer_draft.tunnel_local_port.parse::<u16>() {
+            Ok(port) if port != 0 => port,
+            _ => {
+                self.ssh_state.status_message = Some("Enter a valid local tunnel port".into());
+                cx.notify();
+                return;
+            }
+        };
+        let peer_port = match self.ssh_state.peer_draft.tunnel_remote_port.parse::<u16>() {
+            Ok(port) if port != 0 => port,
+            _ => {
+                self.ssh_state.status_message = Some("Enter a valid peer tunnel port".into());
+                cx.notify();
+                return;
+            }
+        };
+        if self
+            .ssh_state
+            .peer_tunnels
+            .iter()
+            .any(|tunnel| tunnel.peer_id == peer.id || tunnel.local_port == local_port)
+        {
+            self.ssh_state.status_message =
+                Some("This peer already has a managed tunnel or the local port is in use".into());
+            cx.notify();
+            return;
+        }
+        let address = match self.validate_trusted_peer(&peer) {
+            Ok(address) => address,
+            Err(error) => {
+                self.ssh_state.status_message =
+                    Some(format!("Trusted peer validation failed: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        match well_ssh::peer::start_local_tunnel(
+            address,
+            peer.ssh_port,
+            &peer.ssh_user,
+            std::path::Path::new(&peer.identity_file),
+            std::path::Path::new(&peer.known_hosts_file),
+            local_port,
+            peer_port,
+        ) {
+            Ok(mut handle) => match handle.is_running() {
+                Ok(true) => {
+                    self.ssh_state.peer_tunnels.push(ActivePeerTunnel {
+                        peer_id: peer.id,
+                        local_port,
+                        peer_port,
+                        handle,
+                    });
+                    self.ssh_state.status_message = Some(format!(
+                        "Tunnel started on 127.0.0.1:{local_port} → peer:{peer_port}"
+                    ));
+                }
+                Ok(false) => {
+                    self.ssh_state.status_message =
+                        Some("SSH tunnel process exited before becoming active".into());
+                }
+                Err(error) => {
+                    self.ssh_state.status_message =
+                        Some(format!("Could not check tunnel process: {error}"));
+                }
+            },
+            Err(error) => {
+                self.ssh_state.status_message = Some(format!("Could not start tunnel: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_peer_tunnel(&mut self, peer_id: &str, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .ssh_state
+            .peer_tunnels
+            .iter()
+            .position(|tunnel| tunnel.peer_id == peer_id)
+        {
+            let tunnel = self.ssh_state.peer_tunnels.remove(index);
+            let local_port = tunnel.local_port;
+            self.ssh_state.status_message = Some(match tunnel.handle.stop() {
+                Ok(()) => format!("Stopped tunnel on 127.0.0.1:{local_port}"),
+                Err(error) => {
+                    format!("Tunnel stop returned an error on 127.0.0.1:{local_port}: {error}")
+                }
+            });
+            cx.notify();
+        }
+    }
+
+    fn refresh_peer_tunnel(&mut self, peer_id: &str, cx: &mut Context<Self>) {
+        let status = self
+            .ssh_state
+            .peer_tunnels
+            .iter_mut()
+            .find(|tunnel| tunnel.peer_id == peer_id)
+            .map(|tunnel| tunnel.handle.is_running());
+        match status {
+            Some(Ok(true)) => {
+                self.ssh_state.status_message = Some("Managed tunnel process is running".into());
+            }
+            Some(Ok(false)) => {
+                self.ssh_state
+                    .peer_tunnels
+                    .retain(|tunnel| tunnel.peer_id != peer_id);
+                self.ssh_state.status_message =
+                    Some("Managed tunnel exited; no active local listener remains".into());
+            }
+            Some(Err(error)) => {
+                self.ssh_state.status_message =
+                    Some(format!("Could not check tunnel process: {error}"));
+            }
+            None => {
+                self.ssh_state.status_message = Some("No managed tunnel is active".into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_trusted_peer(
+        &mut self,
+        peer: &well_config::peers::TrustedPeer,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ssh_state.peer_transfer_busy {
+            self.ssh_state.status_message =
+                Some("Wait for the active transfer to finish before removing trust".into());
+            cx.notify();
+            return;
+        }
+        let original = self.ssh_state.peer_registry.clone();
+        self.ssh_state
+            .peer_registry
+            .peers
+            .retain(|known| known.id != peer.id);
+        let save_result = self
+            .ssh_state
+            .peer_registry_store
+            .as_mut()
+            .ok_or_else(|| "Trusted-peer settings are unavailable".to_string())
+            .and_then(|store| {
+                store
+                    .save(&self.ssh_state.peer_registry)
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(error) = save_result {
+            self.ssh_state.peer_registry = original;
+            self.ssh_state.status_message = Some(format!("Could not remove peer trust: {error}"));
+            cx.notify();
+            return;
+        }
+        self.ssh_state
+            .peer_tunnels
+            .retain(|tunnel| tunnel.peer_id != peer.id);
+        let expected_key_path = self
+            .ssh_state
+            .peer_registry_store
+            .as_ref()
+            .and_then(|store| store.path().parent())
+            .unwrap_or(std::path::Path::new("."))
+            .join("peer-host-keys")
+            .join(&peer.id);
+        let key_path = std::path::Path::new(&peer.known_hosts_file);
+        if key_path != expected_key_path {
+            self.ssh_state.status_message = Some(
+                "Peer removed; pinned key file was outside the managed peer-key directory".into(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Ok(metadata) = std::fs::symlink_metadata(key_path) {
+            if metadata.is_file() && !metadata.file_type().is_symlink() {
+                let _ = std::fs::remove_file(key_path);
+            }
+        }
+        self.ssh_state.status_message = Some(format!("Removed trust for {}", peer.name));
+        cx.notify();
+    }
+
     fn handle_ssh_key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -10049,6 +11166,10 @@ impl WorkspaceView {
                     SshConsoleInputField::NetTargetMac => {
                         self.ssh_state.net_target_mac.pop();
                     }
+                    SshConsoleInputField::PeerDraft => self
+                        .ssh_state
+                        .peer_draft
+                        .backspace(self.ssh_state.peer_draft_field),
                 }
                 cx.notify();
             }
@@ -10138,6 +11259,10 @@ impl WorkspaceView {
                         SshConsoleInputField::NetTargetMac => {
                             self.ssh_state.net_target_mac.push_str(&ch);
                         }
+                        SshConsoleInputField::PeerDraft => self
+                            .ssh_state
+                            .peer_draft
+                            .append(self.ssh_state.peer_draft_field, &ch),
                     }
                     cx.notify();
                 }
@@ -10211,7 +11336,11 @@ impl Render for WorkspaceView {
                 };
                 let is_alt = parser.screen().alternate_screen();
                 let (crow, ccol) = parser.screen().cursor_position();
-                let base = if is_alt { 0 } else { max_scroll.saturating_sub(scrollback) };
+                let base = if is_alt {
+                    0
+                } else {
+                    max_scroll.saturating_sub(scrollback)
+                };
                 (base + crow as usize + 1, ccol as usize + 1)
             };
             (
@@ -10281,7 +11410,11 @@ impl Render for WorkspaceView {
                             .text_size(px(10.5))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(0x22d3ee))
-                            .child(if is_active_ssh { format!("SSH: {tab_title}") } else { "Local (zsh)".into() }),
+                            .child(if is_active_ssh {
+                                format!("SSH: {tab_title}")
+                            } else {
+                                "Local (zsh)".into()
+                            }),
                     ),
             )
             .child(
@@ -10297,9 +11430,12 @@ impl Render for WorkspaceView {
                     .text_xs()
                     .font_weight(gpui::FontWeight::BOLD)
                     .cursor(gpui::CursorStyle::PointingHand)
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
-                        cx.stop_propagation();
-                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     .on_click(cx.listener(|view, _event, window, cx| {
                         if view.ssh_state.open {
                             view.ssh_state.open = false;
@@ -10316,15 +11452,30 @@ impl Render for WorkspaceView {
                     .py_0p5()
                     .rounded_md()
                     .border_1()
-                    .border_color(if self.ssh_state.open { rgb(0x06b6d4) } else { rgb(0x263248) })
-                    .bg(if self.ssh_state.open { rgb(0x06b6d4) } else { rgb(0x162030) })
-                    .text_color(if self.ssh_state.open { rgb(0x090d16) } else { rgb(0xe2e8f0) })
+                    .border_color(if self.ssh_state.open {
+                        rgb(0x06b6d4)
+                    } else {
+                        rgb(0x263248)
+                    })
+                    .bg(if self.ssh_state.open {
+                        rgb(0x06b6d4)
+                    } else {
+                        rgb(0x162030)
+                    })
+                    .text_color(if self.ssh_state.open {
+                        rgb(0x090d16)
+                    } else {
+                        rgb(0xe2e8f0)
+                    })
                     .text_xs()
                     .font_weight(gpui::FontWeight::BOLD)
                     .cursor(gpui::CursorStyle::PointingHand)
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
-                        cx.stop_propagation();
-                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     .on_click(cx.listener(|view, _event, window, cx| {
                         view.toggle_ssh_manager(window, cx);
                         cx.stop_propagation();
@@ -10344,9 +11495,12 @@ impl Render for WorkspaceView {
             .flex_row()
             .items_center()
             .gap_2()
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
-                cx.stop_propagation();
-            }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .id("capsule-window-minimize")
@@ -10459,9 +11613,12 @@ impl Render for WorkspaceView {
                     .text_xs()
                     .text_color(rgb(0x94a3b8))
                     .cursor(gpui::CursorStyle::PointingHand)
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
-                        cx.stop_propagation();
-                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.toggle_command_palette(window, cx);
                         cx.stop_propagation();
@@ -10493,9 +11650,12 @@ impl Render for WorkspaceView {
                     .text_xs()
                     .text_color(rgb(0x94a3b8))
                     .cursor(gpui::CursorStyle::PointingHand)
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
-                        cx.stop_propagation();
-                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.toggle_settings_modal(window, cx);
                         cx.stop_propagation();
@@ -10541,16 +11701,20 @@ impl Render for WorkspaceView {
                     .flex_row()
                     .gap_2()
                     .items_center()
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
-                        cx.stop_propagation();
-                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         div()
                             .id(("select", i))
                             .cursor(gpui::CursorStyle::PointingHand)
                             .on_click(cx.listener(move |view, _event, window, cx| {
                                 view.active_tab = i;
-                                let focus = view.tabs[i].active_terminal.read(cx).focus_handle.clone();
+                                let focus =
+                                    view.tabs[i].active_terminal.read(cx).focus_handle.clone();
                                 window.focus(&focus);
                                 cx.notify();
                             }))
@@ -10609,9 +11773,11 @@ impl Render for WorkspaceView {
                     view.toggle_command_palette(window, cx);
                 },
             ))
-            .on_action(cx.listener(|view: &mut WorkspaceView, _: &NewTab, window, cx| {
-                view.add_tab(window, cx);
-            }))
+            .on_action(
+                cx.listener(|view: &mut WorkspaceView, _: &NewTab, window, cx| {
+                    view.add_tab(window, cx);
+                }),
+            )
             .on_action(cx.listener(
                 |view: &mut WorkspaceView, _: &OpenSnippetPicker, window, cx| {
                     view.execute_palette_action("mneme::OpenSnippetPicker", window, cx);
@@ -10622,36 +11788,36 @@ impl Render for WorkspaceView {
                     view.split_active_pane(SplitDirection::Horizontal, window, cx);
                 },
             ))
-            .on_action(cx.listener(
-                |view: &mut WorkspaceView, _: &SplitVertical, window, cx| {
+            .on_action(
+                cx.listener(|view: &mut WorkspaceView, _: &SplitVertical, window, cx| {
                     view.split_active_pane(SplitDirection::Vertical, window, cx);
-                },
-            ))
-            .on_action(cx.listener(
-                |view: &mut WorkspaceView, _: &ClosePane, window, cx| {
+                }),
+            )
+            .on_action(
+                cx.listener(|view: &mut WorkspaceView, _: &ClosePane, window, cx| {
                     view.close_active_pane(window, cx);
-                },
-            ))
-            .on_action(cx.listener(
-                |view: &mut WorkspaceView, _: &FocusNextPane, window, cx| {
+                }),
+            )
+            .on_action(
+                cx.listener(|view: &mut WorkspaceView, _: &FocusNextPane, window, cx| {
                     view.focus_next_pane(window, cx);
-                },
-            ))
-            .on_action(cx.listener(
-                |view: &mut WorkspaceView, _: &OpenSshManager, window, cx| {
+                }),
+            )
+            .on_action(
+                cx.listener(|view: &mut WorkspaceView, _: &OpenSshManager, window, cx| {
                     view.toggle_ssh_manager(window, cx);
-                },
-            ))
-            .on_action(cx.listener(
-                |view: &mut WorkspaceView, _: &OpenSettings, window, cx| {
+                }),
+            )
+            .on_action(
+                cx.listener(|view: &mut WorkspaceView, _: &OpenSettings, window, cx| {
                     view.toggle_settings_modal(window, cx);
-                },
-            ))
-            .on_action(cx.listener(
-                |view: &mut WorkspaceView, _: &ToggleCopilot, window, cx| {
+                }),
+            )
+            .on_action(
+                cx.listener(|view: &mut WorkspaceView, _: &ToggleCopilot, window, cx| {
                     view.execute_palette_action("pythia::ToggleCopilot", window, cx);
-                },
-            ))
+                }),
+            )
             .on_action(cx.listener(
                 |view: &mut WorkspaceView, _: &ToggleInlineEditor, window, cx| {
                     view.execute_palette_action("mneme::ToggleInlineEditor", window, cx);
@@ -10866,9 +12032,17 @@ impl Render for WorkspaceView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .bg(if is_active_ssh { rgb(0x28332a) } else { theme.tab_inactive_bg })
+                    .bg(if is_active_ssh {
+                        rgb(0x28332a)
+                    } else {
+                        theme.tab_inactive_bg
+                    })
                     .border_t_1()
-                    .border_color(if is_active_ssh { rgb(0x8ec07c) } else { theme.border_inactive })
+                    .border_color(if is_active_ssh {
+                        rgb(0x8ec07c)
+                    } else {
+                        theme.border_inactive
+                    })
                     .text_xs()
                     .font_family(font_family)
                     .child(
@@ -10888,7 +12062,11 @@ impl Render for WorkspaceView {
                                     .py_0p5()
                                     .rounded_sm()
                                     .cursor(gpui::CursorStyle::PointingHand)
-                                    .bg(if is_active_ssh { rgb(0x8ec07c) } else { theme.border_inactive })
+                                    .bg(if is_active_ssh {
+                                        rgb(0x8ec07c)
+                                    } else {
+                                        theme.border_inactive
+                                    })
                                     .text_color(if is_active_ssh { theme.bg } else { theme.fg })
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .on_click(cx.listener(|view, _, window, cx| {
@@ -10902,7 +12080,7 @@ impl Render for WorkspaceView {
                                             "Theia SSH ({})",
                                             shortcut_for("theia::OpenSshManager", &bindings)
                                         )
-                                    })
+                                    }),
                             )
                             .child(
                                 div()
@@ -10914,11 +12092,16 @@ impl Render for WorkspaceView {
                                     .child("")
                                     .child(git_branch)
                                     .children(if is_dirty {
-                                        Some(div().text_color(rgb(0xfabd2f)).font_weight(gpui::FontWeight::BOLD).child("*"))
+                                        Some(
+                                            div()
+                                                .text_color(rgb(0xfabd2f))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .child("*"),
+                                        )
                                     } else {
                                         None
-                                    })
-                            )
+                                    }),
+                            ),
                     )
                     .child(
                         div()
@@ -10927,48 +12110,51 @@ impl Render for WorkspaceView {
                             .items_center()
                             .gap_2()
                             .text_color(rgb(0xa89984))
-                            .children(footer_hints.into_iter().enumerate().map(|(hidx, (kb, label))| {
-                                let label_str = label.to_string();
-                                div()
-                                    .id(("footer-hint-pill", hidx))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(theme.bg)
-                                    .text_color(theme.fg)
-                                    .cursor(gpui::CursorStyle::PointingHand)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        if label_str.contains("Functions") {
-                                            view.toggle_command_palette(window, cx);
-                                        } else if label_str.contains("Pythia") {
-                                            view.settings.update(cx, |s, _| {
-                                                s.settings_open = false;
-                                            });
-                                            view.ssh_state.open = false;
-                                            view.palette_open = false;
-                                            let active_term =
-                                                view.tabs[view.active_tab].active_terminal.clone();
-                                            active_term.update(cx, |term, cx| {
-                                                term.pythia.active = !term.pythia.active;
-                                                cx.notify();
-                                            });
-                                            window.focus(&active_term.read(cx).focus_handle);
-                                        } else if label_str.contains("Snippets") {
-                                            view.execute_palette_action(
-                                                "mneme::ExpandSnippet",
-                                                window,
-                                                cx,
-                                            );
-                                        } else if label_str.contains("Split") {
-                                            view.split_active_pane(
-                                                SplitDirection::Horizontal,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }))
-                                    .child(format!("{kb} {label}"))
-                            }))
+                            .children(footer_hints.into_iter().enumerate().map(
+                                |(hidx, (kb, label))| {
+                                    let label_str = label.to_string();
+                                    div()
+                                        .id(("footer-hint-pill", hidx))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.bg)
+                                        .text_color(theme.fg)
+                                        .cursor(gpui::CursorStyle::PointingHand)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            if label_str.contains("Functions") {
+                                                view.toggle_command_palette(window, cx);
+                                            } else if label_str.contains("Pythia") {
+                                                view.settings.update(cx, |s, _| {
+                                                    s.settings_open = false;
+                                                });
+                                                view.ssh_state.open = false;
+                                                view.palette_open = false;
+                                                let active_term = view.tabs[view.active_tab]
+                                                    .active_terminal
+                                                    .clone();
+                                                active_term.update(cx, |term, cx| {
+                                                    term.pythia.active = !term.pythia.active;
+                                                    cx.notify();
+                                                });
+                                                window.focus(&active_term.read(cx).focus_handle);
+                                            } else if label_str.contains("Snippets") {
+                                                view.execute_palette_action(
+                                                    "mneme::ExpandSnippet",
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else if label_str.contains("Split") {
+                                                view.split_active_pane(
+                                                    SplitDirection::Horizontal,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child(format!("{kb} {label}"))
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -10979,7 +12165,7 @@ impl Render for WorkspaceView {
                             .child(
                                 div()
                                     .text_color(rgb(0xa89984))
-                                    .child(format!("{} × {}", cols, rows))
+                                    .child(format!("{} × {}", cols, rows)),
                             )
                             .child(
                                 div()
@@ -11011,8 +12197,12 @@ impl Render for WorkspaceView {
                                         format!("Ln {active_line_no}:{active_col_no}│ln")
                                     })
                                     .on_click(cx.listener(|view, _, window, cx| {
-                                        view.execute_palette_action("terminal::ToggleLineNumbers", window, cx);
-                                    }))
+                                        view.execute_palette_action(
+                                            "terminal::ToggleLineNumbers",
+                                            window,
+                                            cx,
+                                        );
+                                    })),
                             )
                             .child(
                                 div()
@@ -11042,9 +12232,9 @@ impl Render for WorkspaceView {
                                     .child(format!(
                                         "🏛️ Theia's Prism ({})",
                                         shortcut_for("well::OpenSettings", &bindings)
-                                    ))
-                            )
-                    )
+                                    )),
+                            ),
+                    ),
             )
     }
 }
@@ -11078,7 +12268,10 @@ fn bind_runtime_keybindings(cx: &mut App, settings: &Entity<TerminalSettings>) {
         "mneme::ExpandOrNextSnippetPlaceholder",
         ExpandOrNextSnippetPlaceholder
     );
-    bind_action!("mneme::ForceExecuteUnsafeCommand", ForceExecuteUnsafeCommand);
+    bind_action!(
+        "mneme::ForceExecuteUnsafeCommand",
+        ForceExecuteUnsafeCommand
+    );
 
     // The old fixed aliases (⌘⇧P and F12) bypassed persisted remappings and
     // could leave two actions active for one physical key. Rebuild the app
@@ -11102,7 +12295,7 @@ fn main() {
     }
 
     let (app_tx, mut app_rx) = tokio::sync::mpsc::channel(10);
-    
+
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -11194,7 +12387,7 @@ fn main() {
         cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| WorkspaceView::new(cx, settings_model.clone()));
             window.focus(&view.read(cx).tabs[0].active_terminal.read(cx).focus_handle);
-            
+
             view.update(cx, |_, cx| {
                 cx.spawn_in(window, move |weak_view: gpui::WeakEntity<WorkspaceView>, cx: &mut gpui::AsyncWindowContext| {
                     let mut cx = cx.clone();

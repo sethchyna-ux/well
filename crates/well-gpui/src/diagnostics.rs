@@ -18,12 +18,131 @@ pub fn startup_command_output(args: &[String]) -> Result<Option<String>, String>
             .map_err(|error| format!("Could not serialize diagnostics: {error}")),
         ["--help" | "-h"] => Ok(Some(help_text().to_string())),
         ["--diagnose", ..] => Err("--diagnose does not accept additional arguments".to_string()),
+        ["--peer-send", address, port, user, identity, known_hosts, source, destination] => {
+            run_peer_send(
+                address,
+                port,
+                user,
+                identity,
+                known_hosts,
+                source,
+                destination,
+            )
+            .map(Some)
+        }
+        ["--peer-receive", address, port, user, identity, known_hosts, source, destination] => {
+            run_peer_receive(
+                address,
+                port,
+                user,
+                identity,
+                known_hosts,
+                source,
+                destination,
+            )
+            .map(Some)
+        }
+        ["--peer-discover", seconds] => {
+            let seconds = seconds
+                .parse::<u64>()
+                .ok()
+                .filter(|seconds| (1..=15).contains(seconds))
+                .ok_or("Discovery duration must be between 1 and 15 seconds")?;
+            let candidates =
+                well_ssh::peer::discover_peers(std::time::Duration::from_secs(seconds))?;
+            let output = if candidates.is_empty() {
+                "No LAN Well peers discovered. Candidates, when found, are untrusted.".into()
+            } else {
+                let mut output =
+                    String::from("Untrusted LAN candidates (verify and pair before connecting):\n");
+                for candidate in candidates {
+                    use std::fmt::Write as _;
+                    let _ = writeln!(
+                        output,
+                        "{}\t{}\t{}",
+                        candidate.display_name, candidate.address, candidate.ssh_port
+                    );
+                }
+                output
+            };
+            Ok(Some(output))
+        }
+        ["--peer-send" | "--peer-receive", ..] => Err(peer_transfer_usage().into()),
+        ["--peer-discover", ..] => Err("Usage: Well --peer-discover SECONDS (1–15)".into()),
         _ => Ok(None),
     }
 }
 
+fn run_peer_send(
+    address: &str,
+    port: &str,
+    user: &str,
+    identity: &str,
+    known_hosts: &str,
+    source: &str,
+    destination: &str,
+) -> Result<String, String> {
+    let address = parse_peer_address(address)?;
+    let port = parse_peer_port(port)?;
+    let connection = well_ssh::peer::PeerConnection {
+        address,
+        port,
+        user,
+        identity: Path::new(identity),
+        known_hosts: Path::new(known_hosts),
+    };
+    well_ssh::peer::send_file(&connection, Path::new(source), Path::new(destination))?;
+    Ok("File sent over the trusted SSH peer connection.".into())
+}
+
+fn run_peer_receive(
+    address: &str,
+    port: &str,
+    user: &str,
+    identity: &str,
+    known_hosts: &str,
+    source: &str,
+    destination: &str,
+) -> Result<String, String> {
+    let address = parse_peer_address(address)?;
+    let port = parse_peer_port(port)?;
+    let connection = well_ssh::peer::PeerConnection {
+        address,
+        port,
+        user,
+        identity: Path::new(identity),
+        known_hosts: Path::new(known_hosts),
+    };
+    well_ssh::peer::receive_file(&connection, Path::new(source), Path::new(destination))?;
+    Ok("File received over the trusted SSH peer connection.".into())
+}
+
+fn parse_peer_address(value: &str) -> Result<std::net::IpAddr, String> {
+    let address = value
+        .parse()
+        .map_err(|_| "Peer address must be a literal LAN IP address".to_string())?;
+    if !well_ssh::peer::is_lan_address(address) {
+        return Err("Peer address must be private, loopback, or link-local".into());
+    }
+    Ok(address)
+}
+
+fn parse_peer_port(value: &str) -> Result<u16, String> {
+    let port = value
+        .parse::<u16>()
+        .map_err(|_| "Peer SSH port must be between 1 and 65535".to_string())?;
+    if port == 0 {
+        return Err("Peer SSH port must be between 1 and 65535".into());
+    }
+    Ok(port)
+}
+
+fn peer_transfer_usage() -> &'static str {
+    "Usage: Well --peer-send IP PORT USER IDENTITY KNOWN_HOSTS LOCAL_FILE REMOTE_RELATIVE_PATH\n       Well --peer-receive IP PORT USER IDENTITY KNOWN_HOSTS REMOTE_RELATIVE_PATH LOCAL_FILE"
+}
+
 fn help_text() -> &'static str {
-    "Well Terminal\n\nUsage: Well [--version | --diagnose | --help]\n\n  --version   Print the application version without launching the UI.\n  --diagnose  Print a privacy-redacted JSON health report without launching the UI.\n  --help      Print this help without launching the UI."
+    "Well Terminal\n\nUsage: Well [--version | --diagnose | --help]\n       Well --peer-discover SECONDS\n       Well --peer-send IP PORT USER IDENTITY KNOWN_HOSTS LOCAL_FILE REMOTE_RELATIVE_PATH\n       Well --peer-receive IP PORT USER IDENTITY KNOWN_HOSTS REMOTE_RELATIVE_PATH LOCAL_FILE\n\n  --version       Print the application version without launching the UI.\n  --diagnose      Print a privacy-redacted JSON health report without launching the UI.\n  --peer-discover Find untrusted LAN candidates; this does not authorize connections.\n  --peer-send     Send one file through a pinned, authenticated LAN SSH connection.\n  --peer-receive  Receive one selected file through a pinned, authenticated LAN SSH connection.\n  --help          Print this help without launching the UI."
 }
 
 pub fn diagnostic_report() -> Value {
@@ -200,6 +319,55 @@ mod tests {
         let args: Vec<String> = vec![];
         let out = startup_command_output(&args).unwrap();
         assert!(out.is_none());
+    }
+
+    #[test]
+    fn peer_transfer_cli_rejects_hostnames_and_public_addresses() {
+        let args = [
+            "--peer-send",
+            "peer.example",
+            "2222",
+            "well",
+            "identity",
+            "known_hosts",
+            "source",
+            "share/file",
+        ]
+        .map(str::to_string);
+        assert!(startup_command_output(&args)
+            .unwrap_err()
+            .contains("literal LAN IP"));
+
+        let args = [
+            "--peer-receive",
+            "8.8.8.8",
+            "2222",
+            "well",
+            "identity",
+            "known_hosts",
+            "share/file",
+            "destination",
+        ]
+        .map(str::to_string);
+        assert!(startup_command_output(&args)
+            .unwrap_err()
+            .contains("private, loopback, or link-local"));
+    }
+
+    #[test]
+    fn peer_transfer_cli_rejects_incomplete_arguments() {
+        let args = ["--peer-send", "192.168.1.20"].map(str::to_string);
+        assert!(startup_command_output(&args)
+            .unwrap_err()
+            .starts_with("Usage: Well --peer-send"));
+    }
+
+    #[test]
+    fn peer_discovery_duration_is_bounded_before_network_access() {
+        let args = ["--peer-discover", "16"].map(str::to_string);
+        assert!(startup_command_output(&args)
+            .unwrap_err()
+            .contains("between 1 and 15 seconds"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub mod client;
 pub mod keyring;
+pub mod peer;
 pub mod server;
 
 /// Validate an OpenSSH public key and compute the same fingerprint as ssh-keygen.

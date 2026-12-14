@@ -4,6 +4,14 @@ Well is an experimental Rust terminal workspace. The current production target i
 
 The repository also contains exploratory subsystems for AI command assistance, mobile/Flutter wrappers, remote/headless execution, Firebase/Data Connect sync, WebAssembly plugins, SSH, and metrics. Those areas are not treated as production-ready unless explicitly called out in this README.
 
+LAN-only peer sharing is available through authenticated SSH: opt-in discovery
+lists untrusted candidates, and the SSH Console supports explicit fingerprint
+pairing, persisted trusted peers, single-file transfer with byte progress, and
+user-started loopback-only tunnels. Transfers require a configured share root.
+Local paths can be browsed with macOS file dialogs or entered directly; the
+peer share is not browsable. See
+[LAN peer sharing](docs/PEER_SHARING.md) for limits and setup.
+
 ## Current production spine
 
 The v1 path is intentionally narrow:

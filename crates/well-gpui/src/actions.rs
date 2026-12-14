@@ -464,11 +464,7 @@ mod tests {
                 "Workspace".into(),
             ),
             ("well::OpenSettings".into(), "".into(), "Workspace".into()),
-            (
-                "panes::NewTab".into(),
-                "cmd--x".into(),
-                "Workspace".into(),
-            ),
+            ("panes::NewTab".into(), "cmd--x".into(), "Workspace".into()),
         ];
 
         assert_eq!(
@@ -481,7 +477,10 @@ mod tests {
 
     #[test]
     fn runtime_binding_uses_catalog_contexts() {
-        assert_eq!(key_context_for("well::OpenCommandPalette"), Some("Workspace"));
+        assert_eq!(
+            key_context_for("well::OpenCommandPalette"),
+            Some("Workspace")
+        );
         assert_eq!(
             key_context_for("mneme::ExpandOrNextSnippetPlaceholder"),
             Some("MnemeInlineEditor")
