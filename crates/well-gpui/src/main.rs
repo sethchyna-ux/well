@@ -3237,7 +3237,7 @@ impl Default for TheiaSshState {
             pxe_mode: PxeServerMode::ProxyDhcp,
             pxe_server_ip: lan_ip,
             pxe_http_port: "8080".into(),
-            pxe_bootfile: "boot.ipxe".into(),
+            pxe_bootfile: "BOOTX64.EFI".into(),
             boot_source: std::env::var("WELL_AGENTOS_SOURCE").unwrap_or_else(|_| {
                 let candidate = std::path::Path::new("/Volumes/remove/agent-os");
                 if candidate.join("microvm/build.zig").is_file() {
@@ -3541,6 +3541,20 @@ impl WorkspaceView {
             .pxe_server_ip
             .parse::<std::net::Ipv4Addr>()
             .map_err(|_| "Choose a valid interface IPv4 address")?;
+        let http_port = self
+            .ssh_state
+            .pxe_http_port
+            .parse::<u16>()
+            .map_err(|_| "Choose a valid HTTP port")?;
+        let bootfile = self.ssh_state.pxe_bootfile.trim();
+        if bootfile.is_empty()
+            || bootfile.contains('/')
+            || bootfile.contains('\\')
+            || bootfile.contains("..")
+            || bootfile.chars().any(|ch| ch.is_control())
+        {
+            return Err("Choose a safe PXE bootfile name".into());
+        }
         let mode = if self.ssh_state.pxe_mode == PxeServerMode::ProxyDhcp {
             "proxy"
         } else {
@@ -3552,10 +3566,11 @@ impl WorkspaceView {
             String::new()
         };
         Ok(format!(
-            "sudo {} serve --output {} --bind-ip {} --mode {mode}{range}",
+            "sudo {} serve --output {} --bind-ip {} --mode {mode}{range} --http-port {http_port} --bootfile {}",
             Self::boot_companion()?,
             quote(&Self::boot_output().to_string_lossy()),
-            quote(&self.ssh_state.pxe_server_ip)
+            quote(&self.ssh_state.pxe_server_ip),
+            quote(bootfile)
         ))
     }
     fn boot_output() -> std::path::PathBuf {
@@ -3760,9 +3775,31 @@ impl WorkspaceView {
                                 } else {
                                     String::new()
                                 };
+                                let http_port = match view.ssh_state.pxe_http_port.parse::<u16>() {
+                                    Ok(port) => port,
+                                    Err(_) => {
+                                        view.ssh_state.status_message =
+                                            Some("Enter a valid HTTP port".into());
+                                        cx.notify();
+                                        return;
+                                    }
+                                };
+                                let bootfile = view.ssh_state.pxe_bootfile.trim();
+                                if bootfile.is_empty()
+                                    || bootfile.contains('/')
+                                    || bootfile.contains('\\')
+                                    || bootfile.contains("..")
+                                    || bootfile.chars().any(|ch| ch.is_control())
+                                {
+                                    view.ssh_state.status_message =
+                                        Some("Enter a safe PXE bootfile name".into());
+                                    cx.notify();
+                                    return;
+                                }
                                 format!(
-                                    "serve --output {output} --bind-ip {} --mode {mode}{range}",
-                                    quote(&view.ssh_state.pxe_server_ip)
+                                    "serve --output {output} --bind-ip {} --mode {mode}{range} --http-port {http_port} --bootfile {}",
+                                    quote(&view.ssh_state.pxe_server_ip),
+                                    quote(bootfile)
                                 )
                             }
                         };

@@ -28,6 +28,8 @@ begin
   end
   raise 'Unexpected HTTP route' unless get(http,'/missing').start_with?('HTTP/1.1 404')
   raise 'HTTP payload unavailable' unless get(http,'/BOOTX64.EFI').include?("\r\n\r\nMZ")
+  ipxe_script = get(http,'/boot.ipxe')
+  raise 'iPXE stage-2 script unavailable' unless ipxe_script.start_with?('HTTP/1.1 200') && ipxe_script.include?('#!ipxe') && ipxe_script.include?('/BOOTX64.EFI')
   status = JSON.parse(get(http,'/status').split("\r\n\r\n",2).last)
   raise 'HTTP requests not recorded' unless status.fetch('metrics').fetch('http_requests') >= 3
   socket=UDPSocket.new;socket.bind('127.0.0.1',0)

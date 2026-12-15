@@ -65,6 +65,8 @@ enum Action {
         tftp_port: u16,
         #[arg(long, default_value_t = 8080)]
         http_port: u16,
+        #[arg(long, default_value = "BOOTX64.EFI")]
+        bootfile: String,
     },
 }
 fn checked(cmd: &mut Command) -> Result<()> {
@@ -294,6 +296,68 @@ fn firmware_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
         })
         .ok_or_else(|| "Set --firmware or WELL_UEFI_FIRMWARE to x86_64 EDK2 firmware".into())
 }
+fn validate_bootfile(bootfile: &str) -> Result<()> {
+    if bootfile.is_empty()
+        || bootfile.contains('/')
+        || bootfile.contains('\\')
+        || bootfile.contains("..")
+        || bootfile
+            .chars()
+            .any(|ch| ch == '\0' || ch == '\r' || ch == '\n')
+    {
+        return Err("Invalid PXE bootfile name".into());
+    }
+    Ok(())
+}
+fn validate_standalone_pool(
+    bind_ip: Ipv4Addr,
+    mask: Ipv4Addr,
+    range: Option<(Ipv4Addr, Ipv4Addr)>,
+) -> Result<Option<(Ipv4Addr, Ipv4Addr)>> {
+    let Some((start, end)) = range else {
+        return Ok(None);
+    };
+    let start_u32 = u32::from(start);
+    let end_u32 = u32::from(end);
+    let bind_u32 = u32::from(bind_ip);
+    let mask_u32 = u32::from(mask);
+    if start_u32 >= end_u32
+        || (start_u32 & mask_u32) != (bind_u32 & mask_u32)
+        || (end_u32 & mask_u32) != (bind_u32 & mask_u32)
+    {
+        return Err("Invalid lease range for selected subnet".into());
+    }
+    let network = bind_u32 & mask_u32;
+    let broadcast = network | !mask_u32;
+    if (start_u32..=end_u32).contains(&network)
+        || (start_u32..=end_u32).contains(&broadcast)
+        || (start_u32..=end_u32).contains(&bind_u32)
+    {
+        return Err("Lease range includes the network, broadcast, or server address".into());
+    }
+    let mut usable = false;
+    for candidate in start_u32..=end_u32 {
+        if candidate != network && candidate != broadcast && candidate != bind_u32 {
+            usable = true;
+            break;
+        }
+    }
+    if !usable {
+        return Err("Lease range has no usable host addresses".into());
+    }
+    Ok(Some((start, end)))
+}
+fn build_ipxe_script(bind_ip: Ipv4Addr, http_port: u16, bootfile: &str) -> String {
+    let chain_ip = if bind_ip.is_loopback() {
+        Ipv4Addr::new(10, 0, 2, 2)
+    } else {
+        bind_ip
+    };
+    format!(
+        "#!ipxe\nchain --autofree http://{}:{}/{}\n",
+        chain_ip, http_port, bootfile
+    )
+}
 fn run(
     output: PathBuf,
     firmware: Option<PathBuf>,
@@ -319,10 +383,9 @@ fn run(
         if file.bytes().any(|b| b == 44 || b == 10 || b == 13) {
             return Err("Invalid QEMU network boot URL".into());
         }
-        let restrict = if network_url.is_some() { "off" } else { "on" };
         cmd.arg("-netdev")
             .arg(format!(
-                "user,id=boot,restrict={restrict},tftp={},bootfile={file}",
+                "user,id=boot,restrict=off,tftp={},bootfile={file}",
                 output.join("tftpboot").display()
             ))
             .args([
@@ -384,8 +447,10 @@ async fn main() -> Result<()> {
             proxy_port,
             tftp_port,
             http_port,
+            bootfile,
         } => {
             verify(&output)?;
+            validate_bootfile(&bootfile)?;
             if !bind_ip.is_loopback()
                 && !pxe::config::list_network_interfaces()
                     .iter()
@@ -402,15 +467,9 @@ async fn main() -> Result<()> {
                 let (a, b) = range.split_once(',').ok_or("Range must be START,END")?;
                 let a: Ipv4Addr = a.parse()?;
                 let b: Ipv4Addr = b.parse()?;
-                if u32::from(a) >= u32::from(b)
-                    || (u32::from(a) & u32::from(mask)) != (u32::from(bind_ip) & u32::from(mask))
-                    || (u32::from(b) & u32::from(mask)) != (u32::from(bind_ip) & u32::from(mask))
-                {
-                    return Err("Invalid lease range for selected subnet".into());
-                }
-                Some((a, b))
+                validate_standalone_pool(bind_ip, mask, Some((a, b)))?
             } else {
-                None
+                validate_standalone_pool(bind_ip, mask, None)?
             };
             if mode == pxe::config::ServerMode::Standalone && pool.is_none() {
                 return Err(
@@ -432,14 +491,14 @@ async fn main() -> Result<()> {
                     pool_range: pool,
                 },
             ));
-            let tftp = Arc::new(pxe::tftp::TftpServer::new(
-                state.clone(),
-                output.join("tftpboot"),
-                tftp_port,
-            ));
+            let tftp = Arc::new(
+                pxe::tftp::TftpServer::new(state.clone(), output.join("tftpboot"), tftp_port)
+                    .with_http_context(bind_ip, http_port),
+            );
             let listener = tokio::net::TcpListener::bind((bind_ip, http_port)).await?;
             let status_state = state.clone();
             let metrics_state = state.clone();
+            let ipxe_script = build_ipxe_script(bind_ip, http_port, &bootfile);
             let app = axum::Router::new()
                 .route(
                     "/status",
@@ -451,6 +510,22 @@ async fn main() -> Result<()> {
                                 "clients": state.client_snapshots(),
                                 "events": state.get_events()
                             }))
+                        }
+                    }),
+                )
+                .route(
+                    "/boot.ipxe",
+                    axum::routing::get(move || {
+                        let ipxe_script = ipxe_script.clone();
+                        async move {
+                            (
+                                axum::http::StatusCode::OK,
+                                [(
+                                    axum::http::header::CONTENT_TYPE,
+                                    "text/plain; charset=utf-8",
+                                )],
+                                ipxe_script,
+                            )
                         }
                     }),
                 )
@@ -508,6 +583,60 @@ mod tests {
         assert_eq!(
             &image[512 + 6 * 2..512 + 6 * 2 + 2],
             &0xffffu16.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn standalone_pool_rejects_unusable_addresses() {
+        let server = Ipv4Addr::new(192, 168, 1, 10);
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        let valid = (
+            Ipv4Addr::new(192, 168, 1, 100),
+            Ipv4Addr::new(192, 168, 1, 200),
+        );
+        assert_eq!(
+            validate_standalone_pool(server, mask, Some(valid)).unwrap(),
+            Some(valid)
+        );
+
+        for range in [
+            (
+                Ipv4Addr::new(192, 168, 1, 0),
+                Ipv4Addr::new(192, 168, 1, 20),
+            ),
+            (
+                Ipv4Addr::new(192, 168, 1, 250),
+                Ipv4Addr::new(192, 168, 1, 255),
+            ),
+            (
+                Ipv4Addr::new(192, 168, 1, 10),
+                Ipv4Addr::new(192, 168, 1, 20),
+            ),
+        ] {
+            assert!(validate_standalone_pool(server, mask, Some(range)).is_err());
+        }
+    }
+
+    #[test]
+    fn bootfile_validation_rejects_paths_and_controls() {
+        assert!(validate_bootfile("BOOTX64.EFI").is_ok());
+        assert!(validate_bootfile("../BOOTX64.EFI").is_err());
+        assert!(validate_bootfile("efi\\BOOTX64.EFI").is_err());
+        assert!(validate_bootfile("BOOTX64.EFI\n").is_err());
+    }
+
+    #[test]
+    fn ipxe_script_chains_configured_http_bootfile() {
+        let script = build_ipxe_script(Ipv4Addr::new(192, 168, 1, 10), 8081, "BOOTX64.EFI");
+        assert_eq!(
+            script,
+            "#!ipxe\nchain --autofree http://192.168.1.10:8081/BOOTX64.EFI\n"
+        );
+
+        let loopback_script = build_ipxe_script(Ipv4Addr::LOCALHOST, 8080, "BOOTX64.EFI");
+        assert_eq!(
+            loopback_script,
+            "#!ipxe\nchain --autofree http://10.0.2.2:8080/BOOTX64.EFI\n"
         );
     }
 }
