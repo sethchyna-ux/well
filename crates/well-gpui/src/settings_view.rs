@@ -2053,13 +2053,16 @@ impl Render for SettingsView {
                                                 .on_click(cx.listener(move |view, _, _, cx| {
                                                     view.rebinding_index = None;
                                                     view.settings.update(cx, |s, cx| {
-                                                        if let Some(slot) = s.custom_bindings.get_mut(idx) {
+                                                        if let Some(slot) =
+                                                            s.custom_bindings.get_mut(idx)
+                                                        {
                                                             slot.1.clear();
                                                         }
                                                         let _ = s.save_to_disk();
                                                         cx.notify();
                                                     });
-                                                    view.status_msg = Some("✓ Shortcut disabled".into());
+                                                    view.status_msg =
+                                                        Some("✓ Shortcut disabled".into());
                                                     cx.notify();
                                                 }))
                                                 .child("Clear"),

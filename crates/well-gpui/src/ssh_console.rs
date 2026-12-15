@@ -7,6 +7,7 @@
 //! 5. AgentOS x86_64 EFI build/export/QEMU and the real PXE netboot companion (`PxeAndBootloader`)
 //! 6. SMB / CIFS File Shares & Netboot Payload Mounts (`SmbShares`)
 //! 7. Networking Tools: Fast TCP Port Scanner, Live ARP Table, Wake-on-LAN (WoL) UDP Magic Packet, Ping/Packet Sniffer (`NetworkTools`)
+//! 8. LAN peer candidates are untrusted; file transfer uses the authenticated, transfer-only SSH subsystem.
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -28,6 +29,7 @@ pub enum SshConsoleSection {
     PxeAndBootloader,
     SmbShares,
     NetworkTools,
+    PeerSharing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -65,6 +67,112 @@ pub enum SshConsoleInputField {
     SmbUsername,
     NetTargetHost,
     NetTargetMac,
+    PeerDraft,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerDraftField {
+    #[default]
+    Name,
+    Address,
+    Port,
+    User,
+    IdentityFile,
+    Fingerprint,
+    LocalPath,
+    RemotePath,
+    TunnelLocalPort,
+    TunnelRemotePort,
+}
+
+#[derive(Clone, Debug)]
+pub struct PeerDraft {
+    pub name: String,
+    pub address: String,
+    pub port: String,
+    pub user: String,
+    pub identity_file: String,
+    pub fingerprint: String,
+    pub local_path: String,
+    pub remote_path: String,
+    pub tunnel_local_port: String,
+    pub tunnel_remote_port: String,
+}
+
+impl Default for PeerDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            address: String::new(),
+            port: "22".into(),
+            user: std::env::var("USER").unwrap_or_default(),
+            identity_file: "~/.ssh/id_ed25519".into(),
+            fingerprint: String::new(),
+            local_path: String::new(),
+            remote_path: String::new(),
+            tunnel_local_port: "5433".into(),
+            tunnel_remote_port: "5432".into(),
+        }
+    }
+}
+
+impl PeerDraft {
+    pub fn value(&self, field: PeerDraftField) -> &str {
+        match field {
+            PeerDraftField::Name => &self.name,
+            PeerDraftField::Address => &self.address,
+            PeerDraftField::Port => &self.port,
+            PeerDraftField::User => &self.user,
+            PeerDraftField::IdentityFile => &self.identity_file,
+            PeerDraftField::Fingerprint => &self.fingerprint,
+            PeerDraftField::LocalPath => &self.local_path,
+            PeerDraftField::RemotePath => &self.remote_path,
+            PeerDraftField::TunnelLocalPort => &self.tunnel_local_port,
+            PeerDraftField::TunnelRemotePort => &self.tunnel_remote_port,
+        }
+    }
+
+    pub fn append(&mut self, field: PeerDraftField, text: &str) {
+        match field {
+            PeerDraftField::Name => self.name.push_str(text),
+            PeerDraftField::Address => self.address.push_str(text),
+            PeerDraftField::Port => append_digits(&mut self.port, text),
+            PeerDraftField::User => self.user.push_str(text),
+            PeerDraftField::IdentityFile => self.identity_file.push_str(text),
+            PeerDraftField::Fingerprint => self.fingerprint.push_str(text),
+            PeerDraftField::LocalPath => self.local_path.push_str(text),
+            PeerDraftField::RemotePath => self.remote_path.push_str(text),
+            PeerDraftField::TunnelLocalPort => append_digits(&mut self.tunnel_local_port, text),
+            PeerDraftField::TunnelRemotePort => append_digits(&mut self.tunnel_remote_port, text),
+        }
+    }
+
+    pub fn backspace(&mut self, field: PeerDraftField) {
+        self.value_mut(field).pop();
+    }
+
+    pub fn clear(&mut self, field: PeerDraftField) {
+        self.value_mut(field).clear();
+    }
+
+    fn value_mut(&mut self, field: PeerDraftField) -> &mut String {
+        match field {
+            PeerDraftField::Name => &mut self.name,
+            PeerDraftField::Address => &mut self.address,
+            PeerDraftField::Port => &mut self.port,
+            PeerDraftField::User => &mut self.user,
+            PeerDraftField::IdentityFile => &mut self.identity_file,
+            PeerDraftField::Fingerprint => &mut self.fingerprint,
+            PeerDraftField::LocalPath => &mut self.local_path,
+            PeerDraftField::RemotePath => &mut self.remote_path,
+            PeerDraftField::TunnelLocalPort => &mut self.tunnel_local_port,
+            PeerDraftField::TunnelRemotePort => &mut self.tunnel_remote_port,
+        }
+    }
+}
+
+fn append_digits(target: &mut String, text: &str) {
+    target.extend(text.chars().filter(|c| c.is_ascii_digit()));
 }
 
 /// Editable draft for creating or modifying an SSH Host profile.
@@ -1046,6 +1154,24 @@ mod tests {
         let cmd = tunnels[0].build_ssh_command("chyna@192.168.1.12");
         assert!(cmd.contains("-L '127.0.0.1:5433:127.0.0.1:5432'"));
         assert!(cmd.contains("chyna@192.168.1.12"));
+    }
+
+    #[test]
+    fn peer_form_filters_port_fields_and_edits_selected_path() {
+        let mut draft = PeerDraft::default();
+        draft.clear(PeerDraftField::Port);
+        draft.append(PeerDraftField::Port, "22x22");
+        assert_eq!(draft.port, "2222");
+        draft.append(PeerDraftField::LocalPath, "/Users/well/source.txt");
+        assert_eq!(
+            draft.value(PeerDraftField::LocalPath),
+            "/Users/well/source.txt"
+        );
+        draft.backspace(PeerDraftField::LocalPath);
+        assert_eq!(
+            draft.value(PeerDraftField::LocalPath),
+            "/Users/well/source.tx"
+        );
     }
 
     #[test]

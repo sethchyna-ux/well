@@ -39,8 +39,8 @@ fn split_nul_fields(mut bytes: &[u8]) -> Result<Vec<&str>, &'static str> {
         let Some(nul_pos) = bytes.iter().position(|&b| b == 0) else {
             return Err("unterminated NUL field in TFTP packet");
         };
-        let field = core::str::from_utf8(&bytes[..nul_pos])
-            .map_err(|_| "non-UTF8 field in TFTP packet")?;
+        let field =
+            core::str::from_utf8(&bytes[..nul_pos]).map_err(|_| "non-UTF8 field in TFTP packet")?;
         fields.push(field);
         bytes = &bytes[nul_pos + 1..];
     }
@@ -88,7 +88,7 @@ pub fn negotiate_tftp_rrq(
     let mut windowsize: u16 = TFTP_MIN_WINDOWSIZE;
     let mut oack_pairs: Vec<(&'static str, String)> = Vec::new();
 
-    for pair in opt_tokens.chunks_exact(2) {
+    for pair in opt_tokens.as_chunks::<2>().0 {
         let opt_name = pair[0];
         let opt_val = pair[1];
 
@@ -158,7 +158,7 @@ pub fn build_tftp_data_block(
     if start > artifact.len() {
         return None;
     }
-    if start == artifact.len() && !artifact.is_empty() && artifact.len() % blksize != 0 {
+    if start == artifact.len() && !artifact.is_empty() && !artifact.len().is_multiple_of(blksize) {
         return None;
     }
 
@@ -272,7 +272,10 @@ mod tests {
         assert_eq!(session.total_size, 65536);
 
         let oack_bytes = oack.expect("OACK must be emitted");
-        assert_eq!(u16::from_be_bytes([oack_bytes[0], oack_bytes[1]]), TFTP_OPCODE_OACK);
+        assert_eq!(
+            u16::from_be_bytes([oack_bytes[0], oack_bytes[1]]),
+            TFTP_OPCODE_OACK
+        );
         let fields = split_nul_fields(&oack_bytes[2..]).expect("valid OACK NUL fields");
         assert_eq!(
             fields,
@@ -281,7 +284,8 @@ mod tests {
 
         // Classic RFC 1350 RRQ with no options yields None OACK.
         let classic = build_rrq_packet("ipxe.efi", "octet", &[]);
-        let (classic_session, classic_oack) = negotiate_tftp_rrq(&classic, 1024).expect("classic RRQ");
+        let (classic_session, classic_oack) =
+            negotiate_tftp_rrq(&classic, 1024).expect("classic RRQ");
         assert_eq!(classic_session.blksize, 512);
         assert_eq!(classic_session.windowsize, 1);
         assert!(classic_oack.is_none());
