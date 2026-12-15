@@ -1170,3 +1170,45 @@ Completed all three tracks of Iteration 22 across `well-gpui`, `well-editor`, `w
 - Focused verification passed: `well-shell` 50 tests and `well-gpui` library 33 tests. Workspace formatting still reports pre-existing formatting drift in the parent UI edits.
 - Continued Kitty qualification with a bounded 64-entry image-source cache, `a=p` placement reuse at the current cursor, placement-id replacement, and PTY acknowledgements for query/placement/transmit actions with response suppression support. Full focused suites now pass: `well-shell` 51 tests and `well-gpui` library 33 tests.
 - Kitty overlays now store an absolute terminal anchor row and convert it against the active scrollback viewport; alternate-screen anchors remain local to that screen. Added coordinate regression coverage; `well-gpui` library tests pass 34/34.
+
+### Session Update: 2026-12-12 (Code review start)
+- Started a code review for task `0680a25e-3b86-49f9-b05b-08996363a7db`.
+- Initial git state showed no uncommitted changes and no commits ahead of `origin/main`.
+
+### Session Update: 2026-12-12 (PXE implementation audit)
+- Audited the AgentOS PXE companion, pinned PXE dependency, GPUI command generation,
+  HTTP/TFTP routes, and service regression harness.
+- Key finding: iPXE DHCP stage-2 boot is not served as implemented because the HTTP
+  listener exposes only named artifacts and never registers `/boot.ipxe`.
+- PXE companion tests pass 4/4; strict Clippy for `well-boot` is currently blocked
+  by two lints in `crates/well-boot/src/netboot.rs`.
+
+### Session Update: 2026-12-12 (Copilot instructions)
+- Created `.github/copilot-instructions.md` with repository-specific build, test,
+  architecture, GPUI, PTY, AgentOS/PXE, packaging, and working-convention guidance.
+
+### Session Update: 2026-12-12 (PXE implementation)
+- Implemented the `/boot.ipxe` stage-2 HTTP route, configurable HTTP/bootfile
+  companion arguments wired from the GPUI NetOps panel, and standalone pool
+  validation that rejects ranges containing network, broadcast, or server addresses.
+- Added companion regression coverage for pool and bootfile validation and
+  expanded the AgentOS service smoke check for the iPXE script response.
+- Validation: isolated `well-boot` tests pass 7/7; strict isolated Clippy and
+  `cargo check -p well-gpui --locked` pass; real loopback HTTP/TFTP and
+  complete EFI SHA-256 transfer pass.
+- Remaining firmware qualification requires a custom iPXE bootstrap that targets
+  the Well companion rather than the generic netboot.xyz menu.
+- Follow-up attempt: tried to build `/Volumes/remove/ipxe/src` on macOS with an
+  embedded Well HTTP script, but Apple Clang rejected iPXE's GNU/x86 target flags
+  (`-maccumulate-outgoing-args`, `-mno-mmx`, `-mno-sse`,
+  `-fstrength-reduce`, and `-falign-jumps`). Custom iPXE bootstrap qualification
+  therefore remains a Linux/cross-toolchain task.
+
+### Session Update: 2026-12-12 (Custom iPXE toolchain and firmware pass)
+- Installed Homebrew `x86_64-elf-gcc` and initialized a Podman/Linux container
+  engine; built a Debian `linux/amd64` iPXE EFI with an embedded
+  `http://10.0.2.2:8080/boot.ipxe` bootstrap.
+- Fixed loopback-bound stage-2 scripts to advertise QEMU's `10.0.2.2` host gateway
+  and changed QEMU network mode to `restrict=off` for HTTP boot.
+- Custom-iPXE smoke now passes: iPXE loads `BOOTX64.EFI`, AgentOS reaches the
+  graphical shell, and the SHA-256 applet returns `WellBootVerified`.
