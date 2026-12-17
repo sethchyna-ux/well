@@ -11,7 +11,8 @@ pub use mneme::{
     SyntaxClass, WellInputMode,
 };
 pub use snippets::{
-    expand_snippet_template, ExpandedSnippet, ExpandedTabStop, SnippetScope, WellSnippet,
+    default_snippet_path, expand_snippet_template, load_catalog, merge_catalogs, save_catalog,
+    ExpandedSnippet, ExpandedTabStop, SnippetScope, WellSnippet,
 };
 pub use validator::{SafetyAstValidator, ValidationRequest, ValidationResult};
 

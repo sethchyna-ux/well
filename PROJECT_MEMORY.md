@@ -1175,6 +1175,70 @@ Completed all three tracks of Iteration 22 across `well-gpui`, `well-editor`, `w
 - Starting the requested visual and keyboard audit of `dist/Well.app`, covering the terminal/ANSI/Unicode surface, tabs and panes, palette and focus, Mneme/Pythia safety gates, Kitty graphics, AgentOS, SSH host controls, and profiles/shortcut remapping.
 - The session is using direct launches of the packaged app at the repository path only; no `/Applications` installation is permitted.
 
+### Session Update: 2026-12-16 (Pythia AI consolidation Phase 1)
+- Audited Pythia AI subsystem: `src/pythia.rs` is an orphaned, unimported duplicate client (Gemini SSE streaming, `gemini-2.5-flash` default, env-only API key). Production Pythia path is `well-llm::PythiaTranslator` (Gemini 2.0 Flash, keychain + env credentials, offline fallback, image generation, artifact cache, destructive-command gate), used by `crates/well-gpui/src/main.rs`.
+- Removed `src/pythia.rs` (dead code in legacy `src/` being phased out). `cargo check --workspace --locked` passes with no new warnings.
+- Remaining Pythia gaps: provider-backed cancellation, live-provider test coverage (offline/mock only), GGUF engine is header-validation + heuristic (not real inference), HF uses uncensored abliterated models.
+- Snippets subsystem: `WellSnippet`/`MnemeEditor` tab-stop engine complete; missing user snippet persistence (TOML save/load) and GPUI snippet picker UI.
+- Next: Phase 3 (snippet persistence + picker) and Phase 2 (cancellation).
+
+### Session Update: 2026-12-16 (Snippet persistence Phase 3a-3b)
+- Added `save_catalog()`, `load_catalog()`, `merge_catalogs()`, `add_snippet()`, `remove_snippet()`, `default_snippet_path()` to `crates/well-editor/src/snippets.rs`.
+- TOML wrapper (`CatalogWrapper`) since `toml::to_string` doesn't serialize top-level `Vec`. Atomic temp-file + rename for writes.
+- Exported new functions from `crates/well-editor/src/lib.rs`.
+- Added `toml = "0.8"` dependency and `tempfile = "3"` dev-dependency to `crates/well-editor/Cargo.toml`.
+- 7 snippet tests pass (save/load round-trip, missing file empty, merge override, merge add new, add/replace/remove).
+- `cargo test --workspace --locked` passes.
+
+### Session Update: 2026-12-16 (Snippet GPUI wiring Phase 3c-d)
+- Wired `merge_catalogs` into GPUI settings load: built-in catalog + persisted snippets, with fallback to `~/.well/snippets.toml` when persisted list is empty.
+- `persist_to_disk` now also saves snippets TOML to `~/.well/snippets.toml` via `save_catalog()`.
+- Existing snippet CRUD UI (add/save/replace/remove) in `settings_view.rs` SnippetsWorkflows section now persists to disk automatically.
+- `cargo check --workspace --locked` passes; all pre-existing warnings unchanged.
+
+### Session Update: 2026-12-16 (Model directory documentation)
+- Documented `~/.well/models/gemma-2-2b-it-q8_0.gguf` as default GGUF model location in `docs/RUNTIME_LOCATIONS.md`, with `WELL_GGUF_MODEL` env override.
+- Added `~/.well/models` and `~/.well/snippets.toml` to cleanup section.
+
+### Session Update: 2026-12-16 (Pythia cancellation Phase 2)
+- Added `CancellationToken` type (`Arc<AtomicBool>`) and `new_cancellation_token()` to `crates/well-llm/src/lib.rs`.
+- Added `cancellation_token: Option<CancellationToken>` field to `TranslationRequest`.
+- Added cancellation checks before each provider (Gemini, OpenAI, LocalGguf, Ollama, HuggingFace), after each provider returns, before offline fallback, and before final fallback in `PythiaTranslator::translate()`.
+- Added `TranslationResult::for_cancelled()` helper.
+- Added `PythiaTranslator::diagnose_with_cancel()` with cancellation support.
+- GPUI: added `cancel_token` field to `PythiaState`; `execute_pythia()` creates a token and passes it to all provider calls; Escape key cancels in-flight generation while `is_generating`.
+- `well-cli` updated with `cancellation_token: None` in both `TranslationRequest` initializers.
+- `cargo check --workspace --locked`, `cargo test --workspace --locked` (46 suites, 0 failures), and `cargo clippy --workspace --all-targets --locked -- -D warnings` all pass.
+
+### Session Update: 2026-12-16 (Image generation polish Phase 4)
+- Added "Copy Path" button to image preview card in GPUI Pythia modal (`crates/well-gpui/src/main.rs`).
+- Added image dimensions (width x height) to image preview card and history list items using `ImageMetadata`.
+- Added explicit failure state card for image generation errors with "Try again" action that clears the status.
+- Fixed footer layout: status text now wraps in `min_w_0().overflow_hidden().flex_1()` so it no longer runs into the "Pythia 2.0 Engine" badge.
+- Added `use std::path::Path` import for path comparison in preview card.
+- `cargo check --workspace --locked`, `cargo test --workspace --locked` (46 suites, 0 failures), `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo fmt --all -- --check` all pass.
+
+### Session Update: 2026-12-16 (Astraea prompt replacement decision Phase 5)
+- Decision: explicitly defer Astraea shell prompt replacement.
+- Rationale: ROADMAP Phase 8 already defers prompt replacement ("replacing the user's shell prompt remains deferred"). Well's production focus is the terminal app, not shell prompt management. Shell integration requires modifying the user's shell config (invasive, user action needed). The GPUI terminal already renders the shell's own prompt, making Astraea replacement redundant for the primary use case.
+- What IS built and available: AstraeaStateVector (memory-mapped lock-free state vector with seqlock), AstraeaWatcher (zero-subprocess telemetry collector), AstraeaCompiler (sub-100µs prompt compiler with 6 presets), AstraeaShellIntegration (zsh/fish/bash hook snippets), CLI `well prompt [--transient]` and `well shell-init <shell>`, GPUI integration in WorkspaceView, Hermes GetAstraeaState RPC.
+- Users who want Astraea as their shell prompt must manually add `eval "$(well shell-init <shell>)"` to their shell configuration.
+- Updated ROADMAP.md Phase 8 with explicit Astraea boundary documentation.
+
+### Session Update: 2026-12-16 (Hermes IPC honesty Phase 6)
+- Fixed contradictory capability advertisement: `editor.insert` was both in `DEFAULT_APP_METHODS`/dispatched and listed in `is_unsupported_method` + MCP `unsupported_methods`. It is genuinely implemented (`InsertEditorText` opens Mneme), so the unsupported claims were removed from `crates/well-ipc/src/rpc.rs` and `crates/well-ipc/src/mcp.rs`.
+- Updated `rpc_framing_test.rs` unsupported-boundary test to use `profile.save` (genuinely unsupported) and added an IPC regression test asserting `editor.insert` dispatches to the app.
+- GPUI IPC dispatch honesty (`crates/well-gpui/src/main.rs`): `surface.read_text` now returns the real vt100 screen text (rows trimmed) instead of tab counters, resolves explicit `surface_id` against tab IDs, and errors with `surface not found: <id>` for unknown IDs; `surface.send_text` resolves `surface_id` the same way (previously ignored); PTY write errors in `surface.send_text` are now propagated as JSON-RPC errors instead of discarded; `ssh.connect` reports `status: connecting` instead of falsely claiming `connected` before the session is established.
+- GPUI Hermes listener now binds the canonical private endpoint `well_ipc::runtime::socket_path()` (XDG state dir) instead of hard-coded `/tmp/well-caduceus.sock`, and a bind failure is logged to stderr instead of silently swallowed.
+- `cargo check --workspace --locked`, `cargo test --workspace --locked` (46 suites, 0 failures), `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo fmt --all -- --check` all pass.
+
+### Session Update: 2026-12-16 (Live-provider test gate Phase 7)
+- Added the opt-in `live-provider-tests` Cargo feature to `crates/well-llm/Cargo.toml`; it is not enabled by default and never runs in CI.
+- Added `tests::live_provider` module in `crates/well-llm/src/lib.rs` with Gemini, Hugging Face, and Ollama checks that skip (with a printed reason) unless the credential or local server is present. Verified: the feature build runs them and all skip cleanly on this host.
+- Marked `TranslationRequest::cancellation_token` as `#[serde(skip)]` (a runtime token must never be serialized; also fixed a serde derive bound failure surfaced by `--all-targets`).
+- Documented in `docs/AI_SAFETY.md` ("Provider test coverage") that default tests prove nothing about live providers and how to run the opt-in checks.
+- Final verification for the whole plan: `cargo check --workspace --locked`, `cargo test --workspace --locked` (46 suites, 0 failures), `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo fmt --all -- --check` all pass.
+
 ### Session Update: 2026-12-14 (dist UI qualification pass — completed)
 - Audited `/Volumes/remove/well/dist/Well.app` (0.1.0, build 1, PID 75508) at 1280×820 and 900×600 on macOS 27.2.1 (26B131). Only the dist build was used: no `/Applications` install, no provider keys read or printed, no SSH server started, zero app TCP connections throughout.
 - Exercised the PTY/ANSI/Unicode surface, tabs and panes, command palette, Mneme composer and safety gate, Pythia, Kitty image rendering, AgentOS section, SSH host UI, and settings with marker-file canaries plus Vision-OCR bounding boxes, pixel probes, and idle frame diffs (the audit model cannot read screenshots directly).

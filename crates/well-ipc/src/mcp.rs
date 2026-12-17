@@ -13,8 +13,7 @@ pub fn caduceus_capabilities() -> serde_json::Value {
         "unsupported_methods": [
             { "method": "profile.save", "reason": "Profile saving not exposed over IPC" },
             { "method": "workspace.agent_spawn", "reason": "Sandboxed agent workspaces unavailable in desktop runtime" },
-            { "method": "editor.propose_diff", "reason": "Diff application not exposed over IPC" },
-            { "method": "editor.insert", "reason": "Editor insertion not exposed over IPC" }
+            { "method": "editor.propose_diff", "reason": "Diff application not exposed over IPC" }
         ]
     })
 }

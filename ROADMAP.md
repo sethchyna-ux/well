@@ -133,6 +133,19 @@ Status: complete.
 - Mneme inline multi-line composition overlay (`Ctrl+E` toggle) integrated into the active PTY event loop with `Ctrl+Enter` execution and `Esc` dismissal.
 - Hermes IPC RPCs (`surface.switch_tab`, `surface.split`) runtime-backed.
 
+### Astraea prompt engine (built; prompt replacement deferred)
+
+The Astraea state-vector prompt engine (`crates/well-prompt/`) is fully implemented:
+
+- `AstraeaStateVector` — memory-mapped lock-free state vector with seqlock protocol (1024 bytes, 64-byte aligned).
+- `AstraeaWatcher` — zero-subprocess background telemetry collector scanning CWD, git branch/dirty state, ahead/behind, SCM operations, toolchain versions, cloud context, battery, CPU, memory.
+- `AstraeaCompiler` — sub-100µs prompt compiler with 6 presets (Starship, Minimal, Powerline, TokyoNight, Pastel, BracketedSegments) and terminal-control injection hardening.
+- `AstraeaShellIntegration` — native Zsh, Fish, and Bash hook snippets (`well shell-init <shell>`).
+- CLI `well prompt [--transient]` and `well shell-init <shell>` commands.
+- GPUI integration: `AstraeaStateVector` in `WorkspaceView`, updated on tab changes; Hermes `GetAstraeaState` RPC.
+
+**Prompt replacement is explicitly deferred.** Well does not automatically inject Astraea into the user's shell. Users who want Astraea as their shell prompt must manually add `eval "$(well shell-init <shell>)"` to their shell configuration. The GPUI terminal already renders the shell's own prompt, so Astraea replacement is redundant for the primary use case. Revisit only if explicitly requested.
+
 ## Phase 9: direct GPU Kitty graphics pipeline
 
 Status: complete.

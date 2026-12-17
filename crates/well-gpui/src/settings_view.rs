@@ -8,7 +8,9 @@ use crate::theme::{parse_hex_color, rgba_to_hex, CustomThemeHex, Theme};
 use gpui::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use well_editor::{SnippetScope, WellSnippet};
+use well_editor::{
+    default_snippet_path, load_catalog, merge_catalogs, save_catalog, SnippetScope, WellSnippet,
+};
 use well_shell::ssh::SshConfigFile;
 use well_shell::theia_ssh::TheiaSshProfile;
 
@@ -282,10 +284,16 @@ impl TerminalSettings {
                         cursor_blink_ms: persisted.cursor_blink_ms.clamp(200, 1200),
                         cursor_use_accent: persisted.cursor_use_accent,
                         show_line_numbers: persisted.show_line_numbers,
-                        snippets: if persisted.snippets.is_empty() {
-                            WellSnippet::builtin_catalog()
-                        } else {
-                            persisted.snippets
+                        snippets: {
+                            let effective_persisted = if persisted.snippets.is_empty() {
+                                default_snippet_path()
+                                    .ok()
+                                    .and_then(|p| load_catalog(&p).ok())
+                                    .unwrap_or_default()
+                            } else {
+                                persisted.snippets.clone()
+                            };
+                            merge_catalogs(&WellSnippet::builtin_catalog(), &effective_persisted)
                         },
                         ssh_profiles: persisted.ssh_profiles,
                         ssh_tunnels: persisted.ssh_tunnels,
@@ -441,6 +449,16 @@ impl TerminalSettings {
             well_config::operator::OperatorStore::new(&op_path)
                 .save(&payload, self.operator_revision)?,
         );
+
+        // Also persist snippets to the standalone TOML catalog for portability.
+        if let Ok(snippet_path) = default_snippet_path() {
+            if let Err(e) = save_catalog(&self.snippets, &snippet_path) {
+                eprintln!(
+                    "[well-gpui] Failed to persist snippets to {}: {e}",
+                    snippet_path.display()
+                );
+            }
+        }
 
         let msg = format!("Saved all changes to {}", op_path.display());
         self.last_saved_status = Some(msg.clone());

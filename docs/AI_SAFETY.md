@@ -119,3 +119,23 @@ The detector examines each executable segment of compound commands and unwraps c
 - Inserted, copied, pasted, edited, or independently typed commands are the user's responsibility and may execute without Well's direct-execution gate.
 - Provider transport, logging, training, abuse monitoring, and retention are controlled by the selected provider and the user's provider account or deployment policy.
 - Shell and working-directory context can reveal usernames, project names, or sensitive paths. Use Offline Rules or a trusted local Ollama endpoint when that context must not leave the machine.
+
+## Provider test coverage
+
+Default CI and the standard `cargo test --workspace` run exercise Pythia only through
+offline rules, mock image output, and local fakes. They do **not** establish
+live-provider coverage. Opt-in live checks are compiled only with the
+`live-provider-tests` Cargo feature and each one skips unless its credential or
+local service is present:
+
+```bash
+cargo test -p well-llm --features live-provider-tests -- --nocapture
+```
+
+- Gemini checks require `GEMINI_API_KEY` (or a Keychain entry).
+- Hugging Face checks require `HF_TOKEN` (or a Keychain entry).
+- Ollama checks require a reachable local server (default `http://localhost:11434`).
+
+A passing default test run must never be described as proof that a provider works
+end to end. Live runs send the prompt and documented context to the provider, so
+use them deliberately.

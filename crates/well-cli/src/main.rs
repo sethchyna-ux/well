@@ -129,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 image_width: None,
                 image_height: None,
                 force_image_regeneration: false,
+                cancellation_token: None,
             };
 
             let result = well_llm::PythiaTranslator::translate(&req);
@@ -167,6 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 image_width: Some(512),
                 image_height: Some(512),
                 force_image_regeneration: false,
+                cancellation_token: None,
             };
 
             let result = well_llm::PythiaTranslator::translate(&req);

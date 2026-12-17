@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SnippetScope {
@@ -164,6 +165,96 @@ pub fn expand_snippet_template(template: &str) -> ExpandedSnippet {
     }
 }
 
+/// Default on-disk location for user-defined snippets: `~/.well/snippets.toml`.
+pub fn default_snippet_path() -> Result<PathBuf, String> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let dir = Path::new(&home).join(".well");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Unable to create snippets directory {}: {e}", dir.display()))?;
+    Ok(dir.join("snippets.toml"))
+}
+
+/// Save a snippet catalog to disk as TOML, using an atomic temp-file + rename.
+pub fn save_catalog(catalog: &[WellSnippet], path: &Path) -> Result<(), String> {
+    #[derive(serde::Serialize)]
+    struct CatalogWrapper {
+        snippets: Vec<WellSnippet>,
+    }
+    let wrapper = CatalogWrapper {
+        snippets: catalog.to_vec(),
+    };
+    let toml_str = toml::to_string(&wrapper).map_err(|e| e.to_string())?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Invalid snippet path {}", path.display()))?;
+    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+
+    std::fs::write(&temporary, &toml_str).map_err(|e| {
+        format!(
+            "Unable to write temporary snippet catalog {}: {e}",
+            temporary.display()
+        )
+    })?;
+    std::fs::rename(&temporary, path)
+        .map_err(|e| format!("Unable to finalize snippet catalog {}: {e}", path.display()))
+}
+
+/// Load a snippet catalog from disk. Returns an empty catalog if the file does
+/// not exist; any other read/parse error is propagated.
+pub fn load_catalog(path: &Path) -> Result<Vec<WellSnippet>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let data = std::fs::read_to_string(path)
+        .map_err(|e| format!("Unable to read snippet catalog {}: {e}", path.display()))?;
+    #[derive(serde::Deserialize)]
+    struct CatalogWrapper {
+        snippets: Vec<WellSnippet>,
+    }
+    let wrapper: CatalogWrapper = toml::from_str(&data)
+        .map_err(|e| format!("Unable to parse snippet catalog {}: {e}", path.display()))?;
+    Ok(wrapper.snippets)
+}
+
+/// Merge a user catalog over the built-in catalog. User entries with the same
+/// trigger as a built-in entry replace it; otherwise both are included.
+pub fn merge_catalogs(builtin: &[WellSnippet], user: &[WellSnippet]) -> Vec<WellSnippet> {
+    let mut merged: Vec<WellSnippet> = builtin.to_vec();
+    for user_snippet in user {
+        if let Some(pos) = merged
+            .iter()
+            .position(|s| s.trigger == user_snippet.trigger)
+        {
+            merged[pos] = user_snippet.clone();
+        } else {
+            merged.push(user_snippet.clone());
+        }
+    }
+    merged
+}
+
+/// Add a snippet to a catalog in-place, replacing any existing snippet with the
+/// same trigger.
+pub fn add_snippet(catalog: &mut Vec<WellSnippet>, snippet: WellSnippet) {
+    if let Some(pos) = catalog.iter().position(|s| s.trigger == snippet.trigger) {
+        catalog[pos] = snippet;
+    } else {
+        catalog.push(snippet);
+    }
+}
+
+/// Remove a snippet by trigger from a catalog in-place. Returns true if removed.
+pub fn remove_snippet(catalog: &mut Vec<WellSnippet>, trigger: &str) -> bool {
+    if let Some(pos) = catalog.iter().position(|s| s.trigger == trigger) {
+        catalog.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +290,122 @@ mod tests {
         assert!(!SnippetScope::Local.matches_context(true));
         assert!(!SnippetScope::SshRemote.matches_context(false));
         assert!(SnippetScope::SshRemote.matches_context(true));
+    }
+
+    #[test]
+    fn test_save_and_load_catalog_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippets.toml");
+
+        let catalog = vec![WellSnippet {
+            trigger: ":mycmd".into(),
+            label: "My Command".into(),
+            template: "echo ${1:hello}".into(),
+            scope: SnippetScope::Local,
+        }];
+
+        match save_catalog(&catalog, &path) {
+            Ok(()) => {}
+            Err(e) => panic!("save_catalog failed: {e}"),
+        }
+
+        let loaded = load_catalog(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].trigger, ":mycmd");
+        assert_eq!(loaded[0].template, "echo ${1:hello}");
+        assert_eq!(loaded[0].scope, SnippetScope::Local);
+    }
+
+    #[test]
+    fn test_load_catalog_missing_file_returns_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nonexistent.toml");
+        let loaded = load_catalog(&path).unwrap();
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn test_merge_catalogs_user_overrides_builtin() {
+        let builtin = vec![WellSnippet {
+            trigger: ":klogs".into(),
+            label: "Built-in".into(),
+            template: "kubectl logs".into(),
+            scope: SnippetScope::Global,
+        }];
+        let user = vec![WellSnippet {
+            trigger: ":klogs".into(),
+            label: "User override".into(),
+            template: "kubectl logs -f".into(),
+            scope: SnippetScope::Local,
+        }];
+
+        let merged = merge_catalogs(&builtin, &user);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].label, "User override");
+        assert_eq!(merged[0].scope, SnippetScope::Local);
+    }
+
+    #[test]
+    fn test_merge_catalogs_user_adds_new() {
+        let builtin = vec![WellSnippet {
+            trigger: ":klogs".into(),
+            label: "Built-in".into(),
+            template: "kubectl logs".into(),
+            scope: SnippetScope::Global,
+        }];
+        let user = vec![WellSnippet {
+            trigger: ":mycmd".into(),
+            label: "User".into(),
+            template: "echo hi".into(),
+            scope: SnippetScope::Local,
+        }];
+
+        let merged = merge_catalogs(&builtin, &user);
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn test_add_and_remove_snippet() {
+        let mut catalog = vec![WellSnippet {
+            trigger: ":existing".into(),
+            label: "Existing".into(),
+            template: "echo x".into(),
+            scope: SnippetScope::Global,
+        }];
+
+        add_snippet(
+            &mut catalog,
+            WellSnippet {
+                trigger: ":new".into(),
+                label: "New".into(),
+                template: "echo n".into(),
+                scope: SnippetScope::Local,
+            },
+        );
+        assert_eq!(catalog.len(), 2);
+
+        // Replace existing
+        add_snippet(
+            &mut catalog,
+            WellSnippet {
+                trigger: ":existing".into(),
+                label: "Replaced".into(),
+                template: "echo r".into(),
+                scope: SnippetScope::Global,
+            },
+        );
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(
+            catalog
+                .iter()
+                .find(|s| s.trigger == ":existing")
+                .unwrap()
+                .label,
+            "Replaced"
+        );
+
+        assert!(remove_snippet(&mut catalog, ":new"));
+        assert_eq!(catalog.len(), 1);
+        assert!(!remove_snippet(&mut catalog, ":nonexistent"));
     }
 }

@@ -766,7 +766,6 @@ impl Drop for CancelOnDrop {
 }
 fn is_unsupported_method(method: &str) -> Option<&'static str> {
     match method {
-        "editor.insert" => Some("editor.insert is unsupported in the current desktop runtime"),
         "editor.propose_diff" => {
             Some("editor.propose_diff is unsupported in the current desktop runtime")
         }
@@ -1161,6 +1160,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(timed["error"]["code"], -32001);
+    }
+    #[tokio::test]
+    async fn editor_insert_dispatches_instead_of_reporting_a_false_unsupported_boundary() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let service = Arc::new(HermesService::with_methods(tx, &["editor.insert"], || {}).unwrap());
+        let task = tokio::spawn(request(
+            service,
+            json!({"jsonrpc":"2.0", "method":"editor.insert", "params":{"text":"ls -la"}, "id":7}),
+        ));
+        match rx.recv().await.unwrap() {
+            HermesAppCommand::InsertEditorText { text, respond_to } => {
+                assert_eq!(text, "ls -la");
+                respond_to.send(Ok(json!({"status":"success"}))).unwrap();
+            }
+            _ => panic!("editor.insert must dispatch to the application"),
+        }
+        let response = task.await.unwrap().unwrap();
+        assert_eq!(response["result"]["status"], "success");
     }
     #[cfg(unix)]
     fn temp() -> tempfile::TempDir {

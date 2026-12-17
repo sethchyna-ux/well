@@ -3,6 +3,8 @@ use gpui::*;
 
 use well_gpui::{actions, diagnostics, settings_view, ssh_console, terminal};
 
+use std::path::Path;
+
 use actions::{
     filter_actions_with_bindings, footer_hints_for_context, key_context_for, runtime_binding,
     shortcut_for,
@@ -79,6 +81,7 @@ pub struct PythiaState {
     pub query: String,
     pub status: Option<String>,
     pub is_generating: bool,
+    pub cancel_token: Option<well_llm::CancellationToken>,
     pub last_command: Option<String>,
     pub last_explanation: Option<String>,
     pub last_confidence: f32,
@@ -101,6 +104,7 @@ impl Default for PythiaState {
             query: String::new(),
             status: None,
             is_generating: false,
+            cancel_token: None,
             last_command: None,
             last_explanation: None,
             last_confidence: 0.0,
@@ -805,6 +809,7 @@ impl TerminalView {
 
         self.pythia.is_generating = true;
         self.pythia.status = Some("Pythia synthesizing...".to_string());
+        self.pythia.cancel_token = Some(well_llm::new_cancellation_token());
         cx.notify();
 
         let query = trimmed;
@@ -812,6 +817,7 @@ impl TerminalView {
         let cwd = self.cwd.clone().unwrap_or_else(|| ".".to_string());
         let width = self.pythia.width;
         let height = self.pythia.height;
+        let cancel_token = self.pythia.cancel_token.clone();
 
         let provider = self
             .pythia
@@ -867,6 +873,7 @@ impl TerminalView {
                                 image_width: None,
                                 image_height: None,
                                 force_image_regeneration: false,
+                                cancellation_token: cancel_token.clone(),
                             };
                             well_llm::PythiaTranslator::translate(&req)
                         }
@@ -887,11 +894,18 @@ impl TerminalView {
                             image_width: Some(width),
                             image_height: Some(height),
                             force_image_regeneration: force_regeneration,
+                            cancellation_token: cancel_token.clone(),
                         };
                         well_llm::PythiaTranslator::translate(&req)
                     }
                     PythiaMode::StderrDiagnosis => {
-                        well_llm::PythiaTranslator::diagnose(&query, 1, &query, None)
+                        well_llm::PythiaTranslator::diagnose_with_cancel(
+                            &query,
+                            1,
+                            &query,
+                            None,
+                            cancel_token.as_ref(),
+                        )
                     }
                 };
 
@@ -899,37 +913,45 @@ impl TerminalView {
                     if let Some(view) = this.upgrade() {
                         view.update(cx, |view, cx| {
                             view.pythia.is_generating = false;
-                            view.pythia.last_command = Some(result.command.clone());
-                            view.pythia.last_explanation = Some(result.explanation.clone());
-                            view.pythia.last_confidence = result.confidence;
-                            view.pythia.is_destructive =
-                                well_core::ai::detect_destructive_command(&result.command);
-                            view.pythia.provider_used = Some(result.provider_used.clone());
-
-                            if let Some(ref path) = result.generated_image_path {
-                                view.pythia.image_path = Some(path.clone());
-                                if let Ok(bytes) = std::fs::read(path) {
-                                    let gpui_img = gpui::Image::from_bytes(
-                                        terminal::image_format(&bytes)
-                                            .unwrap_or(gpui::ImageFormat::Png),
-                                        bytes,
-                                    );
-                                    view.pythia.image_preview = Some(std::sync::Arc::new(gpui_img));
-                                }
-                                view.pythia.status =
-                                    Some(format!("✓ Image generated via {}", result.provider_used));
-                                view.refresh_image_history(cx);
-                            } else if mode == PythiaMode::ImageStudio {
-                                view.pythia.status = Some(format!(
-                                    "Image generation failed: {}",
-                                    result.explanation
-                                ));
+                            view.pythia.cancel_token = None;
+                            if result.provider_used == "Cancelled" {
+                                view.pythia.status = Some(result.explanation);
                             } else {
-                                view.pythia.status = Some(format!(
-                                    "✓ {} (confidence {:.0}%)",
-                                    result.provider_used,
-                                    result.confidence * 100.0
-                                ));
+                                view.pythia.last_command = Some(result.command.clone());
+                                view.pythia.last_explanation = Some(result.explanation.clone());
+                                view.pythia.last_confidence = result.confidence;
+                                view.pythia.is_destructive =
+                                    well_core::ai::detect_destructive_command(&result.command);
+                                view.pythia.provider_used = Some(result.provider_used.clone());
+
+                                if let Some(ref path) = result.generated_image_path {
+                                    view.pythia.image_path = Some(path.clone());
+                                    if let Ok(bytes) = std::fs::read(path) {
+                                        let gpui_img = gpui::Image::from_bytes(
+                                            terminal::image_format(&bytes)
+                                                .unwrap_or(gpui::ImageFormat::Png),
+                                            bytes,
+                                        );
+                                        view.pythia.image_preview =
+                                            Some(std::sync::Arc::new(gpui_img));
+                                    }
+                                    view.pythia.status = Some(format!(
+                                        "✓ Image generated via {}",
+                                        result.provider_used
+                                    ));
+                                    view.refresh_image_history(cx);
+                                } else if mode == PythiaMode::ImageStudio {
+                                    view.pythia.status = Some(format!(
+                                        "Image generation failed: {}",
+                                        result.explanation
+                                    ));
+                                } else {
+                                    view.pythia.status = Some(format!(
+                                        "✓ {} (confidence {:.0}%)",
+                                        result.provider_used,
+                                        result.confidence * 100.0
+                                    ));
+                                }
                             }
                             cx.notify();
                         });
@@ -1194,7 +1216,14 @@ impl TerminalView {
                 let label = artifact
                     .metadata
                     .as_ref()
-                    .map(|m| m.prompt.chars().take(70).collect::<String>())
+                    .map(|m| {
+                        let dims = if m.width > 0 && m.height > 0 {
+                            format!(" {}x{}", m.width, m.height)
+                        } else {
+                            String::new()
+                        };
+                        format!("{}{}", m.prompt.chars().take(60).collect::<String>(), dims)
+                    })
                     .unwrap_or_else(|| {
                         artifact
                             .path
@@ -1407,6 +1436,24 @@ impl TerminalView {
                                     .child(self.pythia.image_path.clone().unwrap_or_default()),
                             )
                             .child(
+                                div().text_xs().text_color(rgb(0x8ec07c)).child(
+                                    self.pythia
+                                        .image_history
+                                        .iter()
+                                        .find(|a| {
+                                            a.path
+                                                == Path::new(
+                                                    self.pythia.image_path.as_deref().unwrap_or(""),
+                                                )
+                                        })
+                                        .and_then(|a| a.metadata.as_ref())
+                                        .map(|m| {
+                                            format!("{}x{} · {}", m.width, m.height, m.provider)
+                                        })
+                                        .unwrap_or_default(),
+                                ),
+                            )
+                            .child(
                                 div()
                                     .flex()
                                     .flex_row()
@@ -1462,6 +1509,30 @@ impl TerminalView {
                                                 }
                                             }))
                                             .child("📂 Reveal in Finder"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("copy-image-path-btn")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(0x3c3836))
+                                            .border_1()
+                                            .border_color(rgb(0x504945))
+                                            .text_color(theme.fg)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .cursor(gpui::CursorStyle::PointingHand)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(path) = &this.pythia.image_path {
+                                                    cx.write_to_clipboard(
+                                                        gpui::ClipboardItem::new_string(
+                                                            path.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            }))
+                                            .child("📋 Copy Path"),
                                     ),
                             ),
                     );
@@ -1578,6 +1649,48 @@ impl TerminalView {
             }
         }
 
+        // Explicit failure state card for image generation errors.
+        if mode == PythiaMode::ImageStudio
+            && self.pythia.image_path.is_none()
+            && self
+                .pythia
+                .status
+                .as_deref()
+                .is_some_and(|s| s.contains("failed"))
+        {
+            let failure_msg = self.pythia.status.clone().unwrap_or_default();
+            let failure_card = div()
+                .bg(rgb(0x3c1f1e))
+                .border_1()
+                .border_color(rgb(0xcc241d))
+                .rounded_lg()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(0xfb4934))
+                        .child("✖ Image Generation Failed"),
+                )
+                .child(div().text_xs().text_color(rgb(0xa89984)).child(failure_msg))
+                .child(
+                    div()
+                        .id("image-failure-retry")
+                        .text_xs()
+                        .text_color(rgb(0x8ec07c))
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .child("Try again · Select a different provider · Check credentials")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pythia.status = None;
+                            cx.notify();
+                        })),
+                );
+            content = content.child(failure_card);
+        }
+
         let status_text = self
             .pythia
             .status
@@ -1590,7 +1703,13 @@ impl TerminalView {
             .items_center()
             .text_xs()
             .text_color(rgb(0x928374))
-            .child(status_text)
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex_1()
+                    .child(status_text),
+            )
             .child(div().child("Pythia 2.0 Engine"));
 
         let modal_card = div()
@@ -2235,7 +2354,15 @@ impl Render for TerminalView {
                             let key = event.keystroke.key.as_str();
                             match key {
                                 "escape" => {
-                                    this.pythia.active = false;
+                                    if this.pythia.is_generating {
+                                        if let Some(token) = &this.pythia.cancel_token {
+                                            token.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            this.pythia.status =
+                                                Some("Cancelling Pythia request...".to_string());
+                                        }
+                                    } else {
+                                        this.pythia.active = false;
+                                    }
                                 }
                                 "tab" => {
                                     this.pythia.mode = match this.pythia.mode {
@@ -12336,10 +12463,18 @@ fn main() {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let socket_path = std::path::Path::new("/tmp/well-caduceus.sock");
+            let socket_path = well_ipc::runtime::socket_path();
             let server = well_ipc::HermesRpcServer::new(app_tx);
-            if let Ok(bound) = server.bind(socket_path).await {
-                let _ = bound.serve_until(std::future::pending()).await;
+            match server.bind(&socket_path).await {
+                Ok(bound) => {
+                    let _ = bound.serve_until(std::future::pending()).await;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[well-gpui] Hermes IPC unavailable at {}: {error}",
+                        socket_path.display()
+                    );
+                }
             }
         });
     });
@@ -12455,9 +12590,15 @@ fn main() {
                                             let pty = target.read(cx).pty.clone();
                                             {
                                                 let mut writer = pty.writer.lock().unwrap();
-                                                let _ = writer.write_all(input_text.as_bytes());
+                                                match writer.write_all(input_text.as_bytes()) {
+                                                    Ok(()) => {
+                                                        let _ = respond_to.send(Ok(serde_json::json!({ "status": "success" })));
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = respond_to.send(Err(format!("PTY write failed: {e}")));
+                                                    }
+                                                }
                                             }
-                                            let _ = respond_to.send(Ok(serde_json::json!({ "status": "success" })));
                                         }
                                         well_ipc::HermesAppCommand::InsertEditorText { text, respond_to } => {
                                             let target = view.active_terminal(window, cx);
@@ -12475,12 +12616,49 @@ fn main() {
                                                 "event": event_name
                                             })));
                                         }
-                                        well_ipc::HermesAppCommand::ReadSurface { surface_id: _, respond_to } => {
-                                            let _ = respond_to.send(Ok(serde_json::json!({
-                                                "status": "success",
-                                                "active_tab": view.active_tab,
-                                                "total_tabs": view.tabs.len()
-                                            })));
+                                        well_ipc::HermesAppCommand::ReadSurface { surface_id, respond_to } => {
+                                            let terminal = match surface_id {
+                                                Some(id) => view
+                                                    .tabs
+                                                    .iter()
+                                                    .find(|t| t.tab_id == id)
+                                                    .map(|t| t.active_terminal.clone()),
+                                                None => Some(view.active_terminal(window, cx)),
+                                            };
+                                            match terminal {
+                                                Some(target) => {
+                                                    let screen_text = target.read(cx).pty.parser.lock()
+                                                        .map(|p| {
+                                                            let screen = p.screen();
+                                                            let (rows, cols) = screen.size();
+                                                            let mut lines = Vec::new();
+                                                            for r in 0..rows as usize {
+                                                                let mut line = String::new();
+                                                                for c in 0..cols as usize {
+                                                                    if let Some(cell) = screen.cell(r as u16, c as u16) {
+                                                                        line.push_str(cell.contents());
+                                                                    } else {
+                                                                        line.push(' ');
+                                                                    }
+                                                                }
+                                                                lines.push(line.trim_end().to_string());
+                                                            }
+                                                            lines.join("\n")
+                                                        })
+                                                        .unwrap_or_else(|e| format!("{e}"));
+                                                    let _ = respond_to.send(Ok(serde_json::json!({
+                                                        "status": "success",
+                                                        "surface_text": screen_text,
+                                                        "active_tab": view.active_tab,
+                                                    })));
+                                                }
+                                                None => {
+                                                    let _ = respond_to.send(Err(format!(
+                                                        "surface not found: {}",
+                                                        surface_id.unwrap_or_default()
+                                                    )));
+                                                }
+                                            }
                                         }
                                         well_ipc::HermesAppCommand::WorkspaceState { respond_to } => {
                                             let _ = respond_to.send(Ok(serde_json::json!({
@@ -12496,14 +12674,29 @@ fn main() {
                                                 "tab": view.active_tab
                                             })));
                                         }
-                                        well_ipc::HermesAppCommand::SendSurfaceInput { surface_id: _, input_text, respond_to } => {
-                                            let target = view.active_terminal(window, cx);
-                                            let pty = target.read(cx).pty.clone();
-                                            {
-                                                let mut writer = pty.writer.lock().unwrap();
-                                                let _ = writer.write_all(input_text.as_bytes());
+                                        well_ipc::HermesAppCommand::SendSurfaceInput { surface_id, input_text, respond_to } => {
+                                            match view.tabs.iter().find(|t| t.tab_id == surface_id) {
+                                                Some(tab) => {
+                                                    let pty = tab.active_terminal.read(cx).pty.clone();
+                                                    let mut writer = pty.writer.lock().unwrap();
+                                                    match writer.write_all(input_text.as_bytes()) {
+                                                        Ok(()) => {
+                                                            let _ = respond_to.send(Ok(serde_json::json!({
+                                                                "status": "success",
+                                                                "surface_id": surface_id
+                                                            })));
+                                                        }
+                                                        Err(e) => {
+                                                            let _ = respond_to.send(Err(format!("PTY write failed: {e}")));
+                                                        }
+                                                    }
+                                                }
+                                                None => {
+                                                    let _ = respond_to.send(Err(format!(
+                                                        "surface not found: {surface_id}"
+                                                    )));
+                                                }
                                             }
-                                            let _ = respond_to.send(Ok(serde_json::json!({ "status": "success" })));
                                         }
                                         well_ipc::HermesAppCommand::GetPrompt { transient: _, respond_to } => {
                                             let target = view.active_terminal(window, cx);
@@ -12530,7 +12723,7 @@ fn main() {
                                             let dest = target.destination.clone();
                                             view.connect_ssh(target, window, cx);
                                             let _ = respond_to.send(Ok(serde_json::json!({
-                                                "status": "connected",
+                                                "status": "connecting",
                                                 "destination": dest,
                                                 "tab": view.active_tab
                                             })));

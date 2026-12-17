@@ -69,6 +69,16 @@ Pythia image generation writes provider-returned image artifacts to:
 
 Files are content-addressed by provider, prompt, and requested dimensions, so repeated prompts reuse cached output. A manual regenerate request bypasses that cache and refreshes the artifact. Mock PNGs require a test build or the explicit `test-support` Cargo feature as well as `WELL_MOCK_LLM=1`; release builds ignore the environment switch.
 
+## Local GGUF models
+
+The local GGUF tensor engine (`well-llm::GgufEngine`) resolves its default model to:
+
+```text
+~/.well/models/gemma-2-2b-it-q8_0.gguf
+```
+
+Override with `WELL_GGUF_MODEL=/path/to/model.gguf` in the environment. This directory is not created automatically; place a valid GGUF v2/v3 model file there before selecting the `Local GGUF` provider. Well does not ship or download model files.
+
 ## Logs and journals
 
 The desktop app initializes `env_logger`; warnings and errors go to stderr by
@@ -97,6 +107,8 @@ Safe local cleanup targets:
 ```bash
 rm -rf dist/Well.app
 rm -rf ~/.well/generated
+rm -rf ~/.well/models
+rm -f ~/.well/snippets.toml
 rm -f /tmp/well-history.log
 ```
 

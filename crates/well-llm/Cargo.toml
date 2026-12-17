@@ -9,6 +9,9 @@ license = "MIT"
 default = ["local-gguf"]
 local-gguf = []
 test-support = []
+# Opt-in live-provider tests. Never enabled in default CI: requires real
+# provider credentials in the environment and network access.
+live-provider-tests = []
 
 [dependencies]
 well-core = { path = "../well-core" }

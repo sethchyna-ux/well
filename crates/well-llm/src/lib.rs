@@ -24,6 +24,8 @@ pub use ollama::OllamaClient;
 pub use openai::OpenAIClient;
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use well_core::ai::detect_destructive_command;
 
 const IMAGE_CACHE_VERSION: &str = "v2";
@@ -76,6 +78,10 @@ pub struct TranslationRequest {
     pub image_height: Option<u32>,
     #[serde(default)]
     pub force_image_regeneration: bool,
+    /// Optional cancellation token. When set to `true` by the UI at any point,
+    // in-flight provider calls are abandoned and a cancelled result is returned.
+    #[serde(skip)]
+    pub cancellation_token: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +141,18 @@ impl TranslationResult {
             confidence: 0.0,
             is_destructive: false,
             provider_used,
+            fell_back_to_offline: false,
+            generated_image_path: None,
+        }
+    }
+
+    fn for_cancelled() -> Self {
+        Self {
+            command: String::new(),
+            explanation: "Pythia request cancelled by user.".to_string(),
+            confidence: 0.0,
+            is_destructive: false,
+            provider_used: "Cancelled".to_string(),
             fell_back_to_offline: false,
             generated_image_path: None,
         }
@@ -311,6 +329,10 @@ impl PythiaTranslator {
     pub fn translate(req: &TranslationRequest) -> TranslationResult {
         let trimmed_query = req.query.trim();
 
+        if is_cancelled(req) {
+            return TranslationResult::for_cancelled();
+        }
+
         // 1. Image generation path. A real provider must return real image bytes;
         // production requests never masquerade a local test pattern as generated art.
         if let Some(img_prompt) = req.image_prompt.as_deref() {
@@ -405,6 +427,9 @@ impl PythiaTranslator {
         // 2. Try cloud / local LLM if requested
         match &req.provider {
             LlmProvider::Gemini => {
+                if is_cancelled(req) {
+                    return TranslationResult::for_cancelled();
+                }
                 let api_key = resolve_gemini_api_key(req.gemini_api_key.as_deref());
 
                 if let Some(key) = api_key {
@@ -416,6 +441,9 @@ impl PythiaTranslator {
 
                         if let Ok(out) = client.translate_query(trimmed_query, &req.shell, &req.cwd)
                         {
+                            if is_cancelled(req) {
+                                return TranslationResult::for_cancelled();
+                            }
                             return TranslationResult::for_command(
                                 out.command,
                                 out.explanation,
@@ -428,9 +456,15 @@ impl PythiaTranslator {
                 }
             }
             LlmProvider::OpenAI => {
+                if is_cancelled(req) {
+                    return TranslationResult::for_cancelled();
+                }
                 if let Some(key) = resolve_openai_key(None) {
                     let client = OpenAIClient::new(key);
                     if let Ok(out) = client.translate_query(trimmed_query, &req.shell, &req.cwd) {
+                        if is_cancelled(req) {
+                            return TranslationResult::for_cancelled();
+                        }
                         return TranslationResult::for_command(
                             out.command,
                             out.explanation,
@@ -442,6 +476,9 @@ impl PythiaTranslator {
                 }
             }
             LlmProvider::LocalGguf { model_path } => {
+                if is_cancelled(req) {
+                    return TranslationResult::for_cancelled();
+                }
                 let effective_path = if model_path.as_os_str().is_empty() {
                     GgufEngine::default_model_path()
                 } else {
@@ -449,6 +486,9 @@ impl PythiaTranslator {
                 };
                 let engine = GgufEngine::new(effective_path);
                 if let Ok(out) = engine.translate_query(trimmed_query, &req.shell, &req.cwd) {
+                    if is_cancelled(req) {
+                        return TranslationResult::for_cancelled();
+                    }
                     return TranslationResult::for_command(
                         out.command,
                         out.explanation,
@@ -459,6 +499,9 @@ impl PythiaTranslator {
                 }
             }
             LlmProvider::Ollama => {
+                if is_cancelled(req) {
+                    return TranslationResult::for_cancelled();
+                }
                 let base_url = req
                     .ollama_url
                     .clone()
@@ -471,6 +514,9 @@ impl PythiaTranslator {
                 let client = OllamaClient::new(base_url, model);
                 if client.is_available() {
                     if let Ok(out) = client.translate_query(trimmed_query, &req.shell, &req.cwd) {
+                        if is_cancelled(req) {
+                            return TranslationResult::for_cancelled();
+                        }
                         return TranslationResult::for_command(
                             out.command,
                             out.explanation,
@@ -482,6 +528,9 @@ impl PythiaTranslator {
                 }
             }
             LlmProvider::HuggingFaceGemmaAbliterated => {
+                if is_cancelled(req) {
+                    return TranslationResult::for_cancelled();
+                }
                 let token = resolve_hf_token(req.hf_token.as_deref());
 
                 let model = req
@@ -492,6 +541,9 @@ impl PythiaTranslator {
                 if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
                     let client = HuggingFaceClient::new(Some(token), model.clone());
                     if let Ok(out) = client.translate_query(trimmed_query, &req.shell, &req.cwd) {
+                        if is_cancelled(req) {
+                            return TranslationResult::for_cancelled();
+                        }
                         return TranslationResult::for_command(
                             out.command,
                             out.explanation,
@@ -506,6 +558,9 @@ impl PythiaTranslator {
         }
 
         // 2. Semantic Offline Rule Matcher
+        if is_cancelled(req) {
+            return TranslationResult::for_cancelled();
+        }
         if let Some(offline_match) = OfflineRuleEngine::translate(trimmed_query) {
             return TranslationResult::for_command(
                 offline_match.command,
@@ -517,6 +572,9 @@ impl PythiaTranslator {
         }
 
         // 3. Graceful fallback when no direct rule matched
+        if is_cancelled(req) {
+            return TranslationResult::for_cancelled();
+        }
         let safe_fallback = format!(
             "printf '%s\\n' {}",
             shell_single_quote(&format!("[Pythia] Unrecognized command: {trimmed_query}"))
@@ -587,6 +645,96 @@ impl PythiaTranslator {
             true,
         )
     }
+
+    /// Diagnoses a command error output with automatic fallback, honoring an
+    /// optional cancellation token.
+    pub fn diagnose_with_cancel(
+        command: &str,
+        exit_code: i32,
+        stderr: &str,
+        gemini_api_key: Option<String>,
+        cancel_token: Option<&CancellationToken>,
+    ) -> TranslationResult {
+        let cancelled = || cancel_token.is_some_and(|t| t.load(Ordering::Relaxed));
+
+        if cancelled() {
+            return TranslationResult::for_cancelled();
+        }
+
+        let api_key = resolve_gemini_api_key(gemini_api_key.as_deref());
+
+        if let Some(key) = api_key {
+            if !key.trim().is_empty() {
+                let client = GeminiClient::new(key);
+                if let Ok(diag) = client.diagnose_stderr(command, exit_code, stderr) {
+                    if cancelled() {
+                        return TranslationResult::for_cancelled();
+                    }
+                    return TranslationResult::for_command(
+                        diag.command,
+                        diag.explanation,
+                        diag.confidence,
+                        "Gemini 2.0 Flash (Diagnostic)".to_string(),
+                        false,
+                    );
+                }
+            }
+        }
+
+        if cancelled() {
+            return TranslationResult::for_cancelled();
+        }
+
+        // Basic offline diagnostic heuristic
+        let (fix, explanation) = if stderr.contains("command not found")
+            || stderr.contains("No such file or directory")
+        {
+            (
+                "which <command>".to_string(),
+                "The executable is missing or not located in your PATH.".to_string(),
+            )
+        } else if stderr.contains("Permission denied") {
+            (
+                format!("chmod +x {command} || sudo {command}"),
+                "Executable permissions or elevated root privileges are required.".to_string(),
+            )
+        } else if stderr.contains("Address already in use") {
+            (
+                "lsof -i :<port> | xargs kill -9".to_string(),
+                "The requested network socket port is already bound by another process."
+                    .to_string(),
+            )
+        } else {
+            (
+                format!("{command} --help"),
+                "Command failed with non-zero exit code. Review the usage flags.".to_string(),
+            )
+        };
+
+        TranslationResult::for_command(
+            fix,
+            explanation.to_string(),
+            0.75,
+            "Offline Diagnostic Heuristics".to_string(),
+            true,
+        )
+    }
+}
+
+/// Cancellation token shared between the UI and provider calls.
+/// Set to `true` to abort in-flight Pythia requests.
+pub type CancellationToken = Arc<AtomicBool>;
+
+/// Creates a new cancellation token initialized to `false`.
+pub fn new_cancellation_token() -> CancellationToken {
+    Arc::new(AtomicBool::new(false))
+}
+
+/// Returns `true` if the request's cancellation token has been set.
+fn is_cancelled(req: &TranslationRequest) -> bool {
+    req.cancellation_token
+        .as_ref()
+        .is_some_and(|t| t.load(Ordering::Relaxed))
 }
 
 /// Quote arbitrary text as one POSIX-shell word. Embedded single quotes are represented by
@@ -767,6 +915,7 @@ mod tests {
             image_width: None,
             image_height: None,
             force_image_regeneration: false,
+            cancellation_token: None,
         };
 
         let res = PythiaTranslator::translate(&req);
@@ -793,6 +942,7 @@ mod tests {
             image_width: None,
             image_height: None,
             force_image_regeneration: false,
+            cancellation_token: None,
         };
 
         let res = PythiaTranslator::translate(&req);
@@ -846,6 +996,7 @@ mod tests {
             image_width: None,
             image_height: None,
             force_image_regeneration: false,
+            cancellation_token: None,
         };
 
         let result = PythiaTranslator::translate(&req);
@@ -886,6 +1037,7 @@ mod tests {
             image_width: None,
             image_height: None,
             force_image_regeneration: false,
+            cancellation_token: None,
         };
 
         let res = PythiaTranslator::translate(&req);
@@ -928,6 +1080,7 @@ mod tests {
             image_width: Some(128),
             image_height: Some(128),
             force_image_regeneration: false,
+            cancellation_token: None,
         };
 
         let res = PythiaTranslator::translate(&req);
@@ -956,6 +1109,7 @@ mod tests {
             image_width: Some(64),
             image_height: Some(64),
             force_image_regeneration: false,
+            cancellation_token: None,
         };
 
         let res1 = PythiaTranslator::translate(&req);
@@ -983,6 +1137,7 @@ mod tests {
             image_width: Some(64),
             image_height: Some(64),
             force_image_regeneration: false,
+            cancellation_token: None,
         };
 
         let cached_or_created = PythiaTranslator::translate(&req);
@@ -1016,6 +1171,7 @@ mod tests {
             image_width: Some(32),
             image_height: Some(32),
             force_image_regeneration: false,
+            cancellation_token: None,
         };
         let res = PythiaTranslator::translate(&req);
         assert!(res.generated_image_path.is_some());
@@ -1027,5 +1183,69 @@ mod tests {
             &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
         );
         assert!(res.provider_used.contains("mock image"));
+    }
+
+    /// Opt-in live-provider checks. These compile only with
+    /// `--features live-provider-tests`, and each test skips unless the
+    /// matching credential or local service is present. They are never part of
+    /// default CI and must not be counted as coverage without real credentials.
+    #[cfg(feature = "live-provider-tests")]
+    mod live_provider {
+        use super::*;
+
+        fn request(provider: LlmProvider) -> TranslationRequest {
+            TranslationRequest {
+                query: "list files in this directory".to_string(),
+                shell: "sh".to_string(),
+                cwd: ".".to_string(),
+                provider,
+                gemini_api_key: None,
+                gemini_model: None,
+                ollama_url: None,
+                ollama_model: None,
+                hf_token: None,
+                hf_model: None,
+                image_prompt: None,
+                image_width: None,
+                image_height: None,
+                force_image_regeneration: false,
+                cancellation_token: None,
+            }
+        }
+
+        #[test]
+        fn live_gemini_translates_when_a_credential_is_present() {
+            if resolve_gemini_api_key(None).is_none() {
+                eprintln!("skipping live Gemini check: no credential configured");
+                return;
+            }
+            let result = PythiaTranslator::translate(&request(LlmProvider::Gemini));
+            assert!(!result.command.is_empty());
+            assert_eq!(result.provider_used, "Gemini 2.0 Flash");
+        }
+
+        #[test]
+        fn live_huggingface_translates_when_a_token_is_present() {
+            if resolve_hf_token(None).is_none() {
+                eprintln!("skipping live Hugging Face check: no token configured");
+                return;
+            }
+            let result =
+                PythiaTranslator::translate(&request(LlmProvider::HuggingFaceGemmaAbliterated));
+            assert!(!result.command.is_empty());
+            assert!(result.provider_used.starts_with("Gemma Abliterated"));
+        }
+
+        #[test]
+        fn live_ollama_translates_when_the_local_server_is_available() {
+            let client = OllamaClient::new("http://localhost:11434", "qwen2.5-coder");
+            if !client.is_available() {
+                eprintln!("skipping live Ollama check: local server not reachable");
+                return;
+            }
+            let result = PythiaTranslator::translate(&request(LlmProvider::Ollama));
+            assert!(!result.command.is_empty());
+            assert_eq!(result.provider_used, "Ollama (Local)");
+        }
     }
 }

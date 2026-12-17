@@ -125,9 +125,9 @@ async fn framed_unsupported_method_returns_explicit_boundary_error() {
         &mut stream,
         serde_json::json!({
             "jsonrpc": "2.0",
-            "method": "editor.insert",
-            "params": { "text": "hello" },
-            "id": "ei"
+            "method": "profile.save",
+            "params": { "name": "work" },
+            "id": "ps"
         }),
     )
     .await;
@@ -138,7 +138,7 @@ async fn framed_unsupported_method_returns_explicit_boundary_error() {
         resp["error"]["message"]
             .as_str()
             .unwrap_or("")
-            .contains("editor.insert is unsupported"),
+            .contains("profile.save is unsupported"),
         "unexpected message: {}",
         resp["error"]["message"]
     );
